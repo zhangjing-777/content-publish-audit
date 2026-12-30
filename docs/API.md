@@ -214,7 +214,7 @@ curl http://172.18.0.130/api/content-publish-audit/api/v1/audits/b80e20ea09644f8
 | `content_id` | 提交时传的内容 ID |
 | `status` | `processing` 检测中，`completed` 已完成 |
 | `result` | 总结论：`合规`、`不合规`、`不确定`；检测中为 `null` |
-| `reason` | 总理由，会注明是哪一项内容。长视频的理由可能很长，展示时建议折叠 |
+| `reason` | 总理由，会注明是哪一项内容。合规视频会给出整个视频的内容总结和合规理由；问题较多时理由可能较长，展示时建议折叠 |
 | `check_failed` | `true` 表示检测没有全部完成，如文件损坏、模型不可用 |
 | `items` | 每段文字、每张图片、每个视频各自的结论 |
 | `created_at`、`finished_at` | 提交和完成时间，北京时间，格式如 `2026-12-30T10:00:00+08:00` |

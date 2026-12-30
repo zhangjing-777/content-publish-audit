@@ -19,7 +19,7 @@ from openai import APIStatusError, AsyncOpenAI
 
 from app.config import settings
 from app.prompt import get_markdown_prompt, get_single_image_prompt
-from app.video_prompt import get_video_prompt
+from app.video_prompt import get_video_prompt, get_video_summary_prompt
 
 logger = logging.getLogger(__name__)
 
@@ -120,6 +120,15 @@ def parse_frames_result(content: Optional[str], times: List[float]) -> FramesChe
                        summary=summary[:500] if isinstance(summary, str) else "")
 
 
+def parse_video_summary(content: Optional[str]) -> FramesCheck:
+    """解析整个视频的总结；缺内容或理由时抛 ValueError"""
+    data = load_json(content)
+    text, reason = data.get("content"), data.get("reason")
+    if not (isinstance(text, str) and text.strip() and isinstance(reason, str) and reason.strip()):
+        raise ValueError("模型返回的视频总结不完整")
+    return FramesCheck("合规", reason.strip()[:500], summary=text.strip()[:500])
+
+
 def image_budget(strategy: Strategy) -> int:
     """一次请求里图片（JPEG 原始字节）合计最多能有多大：扣掉提示词，再扣掉 base64 膨胀的 1/3"""
     text = 40 * 1024 + 6 * len(strategy.type + strategy.contents)  # 汉字转义后最多占 6 字节
@@ -166,6 +175,12 @@ class LLMAuditor:
         return FramesCheck(check.result, check.reason, check.failed,
                            findings=[Finding(times[0], times[-1], check.result, check.reason)])
 
+    async def summarize_video(self, parts: List[Tuple[str, str]]) -> Optional[FramesCheck]:
+        """根据各段 (时间, 理由) 总结整个合规视频，只用于说明，不参与判断。失败时返回 None"""
+        text = "\n".join(f"[{when}] {reason[:400]}" for when, reason in parts)
+        check = await self._check(get_video_summary_prompt(text), parse_video_summary, retries=2)
+        return check if isinstance(check, FramesCheck) else None
+
     async def _rate_limit(self):
         async with self._rate_lock:
             wait = self._last_call + settings.LLM_REQUEST_DELAY - time.monotonic()
@@ -173,7 +188,9 @@ class LLMAuditor:
                 await asyncio.sleep(wait)
             self._last_call = time.monotonic()
 
-    async def _check(self, content, parse: Callable[[Optional[str]], Check] = parse_result) -> Check:
+    async def _check(self, content, parse: Callable[[Optional[str]], Check] = parse_result,
+                     retries: Optional[int] = None) -> Check:
+        retries = min(retries or settings.LLM_MAX_RETRIES, settings.LLM_MAX_RETRIES)
         messages = [
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": content},
@@ -183,7 +200,7 @@ class LLMAuditor:
             extra = {"chat_template_kwargs": {"enable_thinking": settings.LLM_ENABLE_THINKING}}
         error = ""
         async with self._slots:
-            for attempt in range(1, settings.LLM_MAX_RETRIES + 1):
+            for attempt in range(1, retries + 1):
                 await self._rate_limit()
                 start = time.monotonic()
                 try:
@@ -198,11 +215,11 @@ class LLMAuditor:
                     return check
                 except Exception as e:
                     error = f"{type(e).__name__}: {e}"[:500]
-                    logger.warning("LLM 调用失败 (%d/%d): %s", attempt, settings.LLM_MAX_RETRIES, error)
+                    logger.warning("LLM 调用失败 (%d/%d): %s", attempt, retries, error)
                     # 参数、鉴权类错误重试没有意义（408/429 除外）
                     if isinstance(e, APIStatusError) and 400 <= e.status_code < 500 \
                             and e.status_code not in (408, 429):
                         break
-                if attempt < settings.LLM_MAX_RETRIES:
+                if attempt < retries:
                     await asyncio.sleep(min(60, settings.LLM_RETRY_BASE_DELAY * attempt))
         return Check("不确定", f"检测未完成，大模型调用失败: {error}", failed=True)

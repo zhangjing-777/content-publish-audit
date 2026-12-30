@@ -3,6 +3,7 @@ import asyncio
 import hashlib
 import logging
 import tempfile
+import time
 import uuid
 from collections import OrderedDict
 from pathlib import Path
@@ -14,11 +15,13 @@ from app import media
 from app.config import settings
 from app.database import Database
 from app.evidence import Evidence, EvidenceStore
-from app.llm import Check, Finding, LLMAuditor, Strategy, fmt_time, image_budget
+from app.llm import Check, Finding, FramesCheck, LLMAuditor, Strategy, fmt_time, image_budget
 from app.schemas import AuditItem, AuditRequest, AuditResponse, Violation
 from app.strategy import TYPE_NAMES, fetch_strategy, resolve_bindings
 
 logger = logging.getLogger(__name__)
+
+VIDEO_SUMMARY_TIMEOUT = 60.0  # 生成视频总结的时限（秒）
 
 # (结论, 提示, 问题时间段, 问题截图)
 VideoOutcome = Tuple[Check, List[str], List[Violation], List[Tuple[float, bytes]]]
@@ -227,13 +230,14 @@ class AuditService:
         return summarize([(label, c) for (label, _), c in zip(parts, checks)]), warnings
 
     async def _audit_video(self, url: str, strategy: Strategy) -> VideoOutcome:
+        deadline = time.monotonic() + settings.TASK_TIMEOUT_SECONDS
         async with self._video_jobs:
             with tempfile.TemporaryDirectory(prefix="publish-audit-") as tmp:
                 path = await asyncio.to_thread(media.download_video, url, Path(tmp) / "video")
-                return await self._audit_video_file(path, strategy)
+                return await self._audit_video_file(path, strategy, deadline)
 
     async def _audit_video_file(
-            self, path: Path, strategy: Strategy) -> VideoOutcome:
+            self, path: Path, strategy: Strategy, deadline: float) -> VideoOutcome:
         info = await asyncio.to_thread(media.probe_video, path)
         times, interval = media.frame_times(info.duration)
 
@@ -283,14 +287,35 @@ class AuditService:
 
         violations = merge_findings(findings, interval)
         if not violations:
+            # 各批的概述容易只剩后面的内容，所以多于一批时根据全部批次重新总结
+            parts = [(when, c.reason) for when, c in reasons if c.reason]
+            detail = parts[0][1] if parts else ""
+            if len(reasons) > 1:
+                whole = await self._summarize_video(parts, deadline)
+                summary, detail = (whole.summary, whole.reason) if whole else ("", "")
             lines = [f"视频内容：{summary}"] if summary else []
-            detail = summarize([r for r in reasons if r[1].reason]).reason if any(r[1].reason for r in reasons) else ""
-            lines.append("合规理由：" + ("\n" if "\n" in detail else "") + (detail or "未发现违规内容"))
+            lines.append("合规理由：" + (detail or "各段画面均未发现违规内容"))
             lines.append(f"（共抽检 {len(times)} 张画面，结合前后文判断）")
             return Check("合规", "\n".join(lines)), warnings, [], []
         total = summarize([(v.time, Check(v.result, v.reason)) for v in violations])
         total.failed = failed
         return total, warnings, violations, await self._screenshots(path, times, violations)
+
+    async def _summarize_video(self, parts: List[Tuple[str, str]], deadline: float) -> Optional[FramesCheck]:
+        """总结只是说明，限时完成；失败或来不及时放弃，不能影响已经得出的结论"""
+        timeout = min(VIDEO_SUMMARY_TIMEOUT, deadline - time.monotonic() - 5)
+        if not parts or timeout <= 0:
+            return None
+
+        async def run():
+            async with self._video_slots:
+                return await self.llm.summarize_video(parts)
+
+        try:
+            return await asyncio.wait_for(run(), timeout)
+        except Exception as e:
+            logger.warning("视频总结失败，不影响结论: %s: %s", type(e).__name__, e)
+            return None
 
     async def _screenshots(self, path: Path, times: List[float],
                            violations: List[Violation]) -> List[Tuple[float, bytes]]:
