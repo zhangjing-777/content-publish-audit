@@ -214,6 +214,7 @@ class AuditService:
         findings: List[Finding] = []
         cache: Dict[float, bytes] = {}
         summary, failed, failures = "", False, 0
+        reasons: List[Tuple[str, Check]] = []  # 各组的判断理由，全部合规时返回
         for group in split_frames(times):
             if failures >= 2:  # 连续失败说明模型不可用，不再逐组重试
                 findings.append(Finding(group[0], times[-1], "不确定", "检测未完成：大模型连续调用失败，后续画面未检测"))
@@ -232,10 +233,15 @@ class AuditService:
                 failed, failures = True, failures + 1
             else:
                 summary, failures = check.summary or summary, 0
+                reasons.append((f"{fmt_time(frames[0][0])}-{fmt_time(frames[-1][0])}", Check("合规", check.reason)))
 
         violations = merge_findings(findings, interval)
         if not violations:
-            return Check("合规", f"抽检的 {len(times)} 张画面结合前后文判断均合规"), warnings, []
+            lines = [f"视频内容：{summary}"] if summary else []
+            detail = summarize([r for r in reasons if r[1].reason]).reason if any(r[1].reason for r in reasons) else ""
+            lines.append("合规理由：" + ("\n" if "\n" in detail else "") + (detail or "未发现违规内容"))
+            lines.append(f"（共抽检 {len(times)} 张画面，结合前后文判断）")
+            return Check("合规", "\n".join(lines)), warnings, []
         total = summarize([(v.time, Check(v.result, v.reason)) for v in violations])
         total.failed = failed
         return total, warnings, violations

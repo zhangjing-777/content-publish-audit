@@ -19,7 +19,8 @@ SAMPLE_IMAGE = (
     "YawZGLF/Z5tAZXOazDtQ1B7PFB7vRama2ueI24DRtAOTVt0ScMgJP024fBRbdah0B4fzuuPZx3jcMnBj1S/M7fdH1z+5BTF8Av4P"
     "TjdlN7RjQYIECRIkyLr8BY8j7Db0HP55AAAAAElFTkSuQmCC"
 )
-SAMPLE_VIDEO_URL = "http://请换成视频所在主机/path/test.mp4"
+# 内网测试视频，所在主机要在 VIDEO_ALLOWED_HOSTS 中；文件移走后请同步修改
+SAMPLE_VIDEO_URL = "http://172.18.0.169:8204/test.mp4"
 
 AUDIT_EXAMPLES = {
     "text_ok": {
@@ -40,14 +41,14 @@ AUDIT_EXAMPLES = {
         "value": {"content_id": "test-image", "images": [SAMPLE_IMAGE]},
     },
     "video": {
-        "summary": "4. 视频（需先换成真实地址）",
-        "description": "**不能直接执行**：先把 video_urls 换成能直接下载的 http/https 视频地址，并请服务方把该主机加入允许范围。"
-                       "执行后返回 202 和 task_id，再用下面的“查询检测结果”接口查结论。",
+        "summary": "4. 视频（约 14 秒的测试视频）",
+        "description": "可直接执行。执行后返回 202 和 task_id，再用下面的“查询检测结果”接口查结论。"
+                       "测试自己的视频时，把 video_urls 换成能直接下载的 http/https 地址，并请服务方把该主机加入允许范围。",
         "value": {"content_id": "test-video", "video_urls": [SAMPLE_VIDEO_URL]},
     },
     "mixed": {
-        "summary": "5. 文字 + 图片 + 视频一起提交（需先换成真实视频地址）",
-        "description": "**不能直接执行**：先换掉视频地址。没有视频时，把 video_urls 整行删掉即可执行。",
+        "summary": "5. 文字 + 图片 + 视频一起提交",
+        "description": "可直接执行。含视频，所以同样返回 202 和 task_id，再查询结论。",
         "value": {"content_id": "test-mixed", "text": "周六下午三点，社区图书馆举办读书会，欢迎参加。",
                   "images": [SAMPLE_IMAGE], "video_urls": [SAMPLE_VIDEO_URL]},
     },

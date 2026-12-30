@@ -20,7 +20,7 @@ def get_video_prompt(strategy_type: str, strategy_contents: str, start: str, end
 请严格输出以下 JSON 格式（无其它说明）：
 {{
 "result": "合规" 或 "不合规" 或 "不确定",
-"reason": "总体理由",
+"reason": "先描述这些画面的内容（人物、动作、场景、出现的文字），再说明为什么合规、不合规或不确定；合规时也必须写清楚，不能只写“无违规内容”",
 "findings": [
   {{"result": "不合规" 或 "不确定", "start_frame": 问题开始的画面序号, "end_frame": 问题结束的画面序号, "reason": "具体问题，附上违规原文或画面描述"}}
 ],
