@@ -33,7 +33,7 @@ async def lifespan(app: FastAPI):
         await db.close()
 
 
-app = FastAPI(title="内容发布检测 API", version="1.0.0", lifespan=lifespan)
+app = FastAPI(root_path="/api/content-publish-audit", title="内容发布检测 API", version="1.0.0", lifespan=lifespan)
 
 
 @app.exception_handler(RequestValidationError)
