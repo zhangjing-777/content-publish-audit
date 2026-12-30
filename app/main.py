@@ -2,13 +2,15 @@
 import asyncio
 import logging
 from contextlib import asynccontextmanager
+from typing import Annotated
 
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import Body, FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from app.config import settings
 from app.database import Database
+from app.examples import AUDIT_DESCRIPTION, AUDIT_EXAMPLES
 from app.llm import LLMAuditor
 from app.schemas import AuditRequest, AuditResponse
 from app.service import AuditService
@@ -43,9 +45,10 @@ async def validation_error(_: Request, exc: RequestValidationError):
     return JSONResponse({"detail": detail}, status_code=422)
 
 
-@app.post("/api/v1/audits", response_model=AuditResponse, summary="提交检测",
+@app.post("/api/v1/audits", response_model=AuditResponse, summary="提交检测", description=AUDIT_DESCRIPTION,
           responses={202: {"model": AuditResponse, "description": "仍在检测，用 task_id 查询结果"}})
-async def create_audit(req: AuditRequest, request: Request, response: Response):
+async def create_audit(req: Annotated[AuditRequest, Body(openapi_examples=AUDIT_EXAMPLES)],
+                       request: Request, response: Response):
     """
     文字、图片、视频可以一起提交。
     - 在等待时间内检测完：返回 200，status=completed，直接带结论
