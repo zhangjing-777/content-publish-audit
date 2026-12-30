@@ -64,20 +64,25 @@ def _flatten(img: Image.Image) -> Image.Image:
     return img.convert("RGB")
 
 
-def _compress(img: Image.Image, max_side: int = settings.IMAGE_MAX_LONG_SIDE) -> bytes:
-    """压缩参数与 cds-url-audit-img -hx 的 compress_image_bytes 一致"""
+def _compress(img: Image.Image, max_side: int, max_bytes: int) -> bytes:
+    """缩到 max_side 以内并压到 max_bytes 以内：先降质量，仍放不下再逐步缩小尺寸"""
     long_side = max(img.size)
     if long_side > max_side:
-        scale = max_side / long_side
-        img = img.resize((max(1, int(img.width * scale)), max(1, int(img.height * scale))), Image.LANCZOS)
-    data = b""
-    for quality in (settings.IMAGE_JPEG_QUALITY, 70):
-        buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=quality, optimize=True)
-        data = buf.getvalue()
-        if len(data) <= settings.IMAGE_MAX_BYTES:
-            break
-    return data
+        img = _scale(img, max_side / long_side)
+    max_bytes = min(max_bytes, settings.IMAGE_MAX_BYTES)
+    qualities = [settings.IMAGE_JPEG_QUALITY, 70, 60]
+    while True:
+        for quality in qualities:
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=quality, optimize=True)
+            data = buf.getvalue()
+            if len(data) <= max_bytes or max(img.size) < 200:
+                return data
+        img, qualities = _scale(img, 0.85), [60]
+
+
+def _scale(img: Image.Image, ratio: float) -> Image.Image:
+    return img.resize((max(1, int(img.width * ratio)), max(1, int(img.height * ratio))), Image.LANCZOS)
 
 
 def _slice(img: Image.Image) -> List[Image.Image]:
@@ -97,7 +102,7 @@ def _slice(img: Image.Image) -> List[Image.Image]:
     ]
 
 
-def prepare_image(raw: bytes) -> Tuple[List[Tuple[str, bytes]], List[str]]:
+def prepare_image(raw: bytes, max_bytes: int = settings.IMAGE_MAX_BYTES) -> Tuple[List[Tuple[str, bytes]], List[str]]:
     """
     把一张图片变成要送审的若干张 JPEG。
     返回 ([(位置说明, jpeg)], warnings)；普通图片只有一项，位置说明为空。
@@ -128,7 +133,7 @@ def prepare_image(raw: bytes) -> Tuple[List[Tuple[str, bytes]], List[str]]:
                     f"第{n + 1}帧" if len(picks) > 1 else "",
                     f"第{i}段" if len(slices) > 1 else "",
                 ])
-                out.append((label, _compress(part)))
+                out.append((label, _compress(part, settings.IMAGE_MAX_LONG_SIDE, max_bytes)))
         return out, warnings
     except MediaError:
         raise
@@ -241,7 +246,7 @@ def frame_times(duration: float) -> Tuple[List[float], float]:
     return times, interval
 
 
-def extract_frame(path: Path, second: float) -> bytes:
+def extract_frame(path: Path, second: float, max_bytes: int) -> bytes:
     side = settings.VIDEO_FRAME_LONG_SIDE
     source = ["-ss", f"{second:.3f}", "-i", f"file:{path}", "-map", "0:V:0",
               "-vf", f"scale='min({side},iw)':'min({side},ih)':force_original_aspect_ratio=decrease"]
@@ -255,4 +260,4 @@ def extract_frame(path: Path, second: float) -> bytes:
             raw = last.read_bytes() if last.exists() else b""
     if not raw:
         raise MediaError("该时间点没有画面")
-    return _compress(Image.open(io.BytesIO(raw)).convert("RGB"), side)
+    return _compress(Image.open(io.BytesIO(raw)).convert("RGB"), side, max_bytes)

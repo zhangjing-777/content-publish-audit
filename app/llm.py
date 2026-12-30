@@ -120,6 +120,12 @@ def parse_frames_result(content: Optional[str], times: List[float]) -> FramesChe
                        summary=summary[:500] if isinstance(summary, str) else "")
 
 
+def image_budget(strategy: Strategy) -> int:
+    """一次请求里图片（JPEG 原始字节）合计最多能有多大：扣掉提示词，再扣掉 base64 膨胀的 1/3"""
+    text = 40 * 1024 + 6 * len(strategy.type + strategy.contents)  # 汉字转义后最多占 6 字节
+    return max(100 * 1024, (settings.LLM_MAX_REQUEST_KB * 1024 - text) * 3 // 4)
+
+
 class LLMAuditor:
     def __init__(self):
         self._client = AsyncOpenAI(

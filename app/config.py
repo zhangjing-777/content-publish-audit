@@ -1,7 +1,7 @@
 """配置管理：全部从环境变量 / .env 读取"""
 from typing import List, Optional
 
-from pydantic import field_validator, model_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -28,6 +28,9 @@ class Settings(BaseSettings):
     LLM_RETRY_BASE_DELAY: float = 2
     # Qwen3.6 默认会先思考再回答，设为 false 关闭；留空表示不传该参数（不支持的模型用）
     LLM_ENABLE_THINKING: Optional[bool] = None
+    # 单次请求体的上限（KB）。模型网关实测 0.9MB 能过、1.1MB 返回 413；网关调大后把它一起调大，
+    # 视频每次就能送更多画面，图片也不用压得那么小
+    LLM_MAX_REQUEST_KB: int = Field(900, ge=300)
     LLM_REQUEST_DELAY: float = 0.6  # 两次请求的最小间隔（秒）
 
     # ---------- 策略服务（strategy-manager） ----------
@@ -54,7 +57,7 @@ class Settings(BaseSettings):
     VIDEO_MAX_COUNT: int = 5
     VIDEO_FRAME_INTERVAL: float = 1  # 抽帧间隔（秒）
     VIDEO_MAX_FRAMES: int = 300      # 单个视频最多抽帧数，超长视频会自动拉大间隔
-    VIDEO_FRAMES_PER_REQUEST: int = 16  # 每次把多少张连续画面一起送给模型
+    VIDEO_FRAMES_PER_REQUEST: int = 16  # 每次最多把多少张连续画面一起送给模型（还受 LLM_MAX_REQUEST_KB 限制）
     VIDEO_FRAMES_OVERLAP: int = 2       # 相邻两次重叠的画面数，避免动作被切断
     VIDEO_FRAME_LONG_SIDE: int = 1280   # 视频画面的长边上限
 

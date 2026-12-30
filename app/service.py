@@ -6,14 +6,14 @@ import tempfile
 import uuid
 from collections import OrderedDict
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple, Union
 
 from fastapi import HTTPException
 
 from app import media
 from app.config import settings
 from app.database import Database
-from app.llm import Check, Finding, LLMAuditor, Strategy, fmt_time
+from app.llm import Check, Finding, LLMAuditor, Strategy, fmt_time, image_budget
 from app.schemas import AuditItem, AuditRequest, AuditResponse, Violation
 from app.strategy import fetch_strategy
 
@@ -52,10 +52,18 @@ def split_text(text: str) -> List[str]:
     return [text[i:i + size] for i in range(0, len(text) - overlap, size - overlap)]
 
 
-def split_frames(times: List[float]) -> List[List[float]]:
-    """把时间点分成连续的若干组，相邻组重叠几张"""
-    size, step = settings.VIDEO_FRAMES_PER_REQUEST, settings.VIDEO_FRAMES_PER_REQUEST - settings.VIDEO_FRAMES_OVERLAP
-    return [times[i:i + size] for i in range(0, max(1, len(times) - settings.VIDEO_FRAMES_OVERLAP), step)]
+MIN_FRAMES_PER_REQUEST = 4  # 再大的画面也要压到一次能放下这么多张，否则看不出前后文
+
+
+def take_frames(frames: List[Tuple[float, bytes]], budget: int) -> List[Tuple[float, bytes]]:
+    """从头取尽量多的连续画面，合计不超过 budget 字节"""
+    total, count = 0, 0
+    for _, jpeg in frames:
+        total += len(jpeg)
+        if count and total > budget:
+            break
+        count += 1
+    return frames[:count]
 
 
 def merge_findings(findings: List[Finding], gap: float) -> List[Violation]:
@@ -189,7 +197,7 @@ class AuditService:
         return summarize(list(zip(labels, checks))), []
 
     async def _audit_image(self, raw: bytes, strategy: Strategy) -> Tuple[Check, List[str]]:
-        parts, warnings = await asyncio.to_thread(media.prepare_image, raw)
+        parts, warnings = await asyncio.to_thread(media.prepare_image, raw, image_budget(strategy))
         checks = await asyncio.gather(*[self.llm.check_image(jpeg, strategy) for _, jpeg in parts])
         return summarize([(label, c) for (label, _), c in zip(parts, checks)]), warnings
 
@@ -210,30 +218,43 @@ class AuditService:
         if info.has_audio:
             warnings.append("视频含有音频，音频内容未检测")
 
-        # 各组按时间先后依次检测：后一组要用到前一组的内容概述来理解前后文
+        # 按时间先后分批检测，每批不超过模型网关的请求上限，最后合并成这一个视频的结论。
+        # 必须依次进行：后一批要用到前面的内容概述来理解前后文
         findings: List[Finding] = []
-        cache: Dict[float, bytes] = {}
+        budget = image_budget(strategy)
+        cache: Dict[float, Union[bytes, media.MediaError]] = {}
         summary, failed, failures = "", False, 0
-        reasons: List[Tuple[str, Check]] = []  # 各组的判断理由，全部合规时返回
-        for group in split_frames(times):
-            if failures >= 2:  # 连续失败说明模型不可用，不再逐组重试
-                findings.append(Finding(group[0], times[-1], "不确定", "检测未完成：大模型连续调用失败，后续画面未检测"))
+        reasons: List[Tuple[str, Check]] = []  # 各批的判断理由，全部合规时返回
+        start = 0
+        while start < len(times):
+            if failures >= 2:  # 连续失败说明模型不可用，不再逐批重试
+                findings.append(Finding(times[start], times[-1], "不确定", "检测未完成：大模型连续调用失败，后续画面未检测"))
                 break
-            frames, bad = await self._extract(path, group, cache)
-            cache = dict(frames)
-            if bad:
-                failed = True
-                findings += [Finding(t, t, "不确定", reason) for t, reason in bad]
-            if not frames:
-                continue
-            async with self._video_slots:
-                check = await self.llm.check_frames(frames, summary, strategy)
-            findings += check.findings
-            if check.failed:
-                failed, failures = True, failures + 1
-            else:
-                summary, failures = check.summary or summary, 0
-                reasons.append((f"{fmt_time(frames[0][0])}-{fmt_time(frames[-1][0])}", Check("合规", check.reason)))
+            window = times[start:start + settings.VIDEO_FRAMES_PER_REQUEST]
+            cache = await self._extract(path, window, cache, budget // MIN_FRAMES_PER_REQUEST)
+            frames = take_frames([(t, cache[t]) for t in window if isinstance(cache[t], bytes)], budget)
+            # 本批处理到哪里：取到的最后一张；后面只剩坏画面时算到窗口末尾
+            end = start + len(window)
+            if frames and any(t > frames[-1][0] and isinstance(cache[t], bytes) for t in window):
+                end = times.index(frames[-1][0]) + 1
+            for t in times[start:end]:
+                if isinstance(cache[t], media.MediaError):
+                    failed = True
+                    findings.append(Finding(t, t, "不确定", f"检测未完成：{cache[t]}"))
+            if frames:
+                async with self._video_slots:
+                    check = await self.llm.check_frames(frames, summary, strategy)
+                findings += check.findings
+                if check.failed:
+                    failed, failures = True, failures + 1
+                else:
+                    summary, failures = check.summary or summary, 0
+                    reasons.append((f"{fmt_time(frames[0][0])}-{fmt_time(frames[-1][0])}", Check("合规", check.reason)))
+            if end >= len(times):
+                break
+            # 相邻两批重叠几张，避免动作被切断；一批画面少时只重叠 1 张，否则重复太多
+            overlap = min(settings.VIDEO_FRAMES_OVERLAP, len(frames) // 4)
+            start = max(start + 1, end - overlap)
 
         violations = merge_findings(findings, interval)
         if not violations:
@@ -246,21 +267,16 @@ class AuditService:
         total.failed = failed
         return total, warnings, violations
 
-    async def _extract(self, path: Path, times: List[float], cache: Dict[float, bytes]):
-        """抽取一组画面。返回 ([(秒, jpeg)], [(秒, 失败原因)])"""
-        async def one(second: float) -> bytes:
+    async def _extract(self, path: Path, times: List[float], cache: Dict[float, Union[bytes, media.MediaError]],
+                       max_bytes: int) -> Dict[float, Union[bytes, media.MediaError]]:
+        """抽取这些时间点的画面，已在 cache 中的不重复抽。抽不出来的，值为 MediaError"""
+        async def one(second: float):
             if second in cache:
                 return cache[second]
             async with self._extract_slots:
-                return await asyncio.to_thread(media.extract_frame, path, second)
+                try:
+                    return await asyncio.to_thread(media.extract_frame, path, second, max_bytes)
+                except media.MediaError as e:
+                    return e
 
-        results = await asyncio.gather(*[one(t) for t in times], return_exceptions=True)
-        frames, bad = [], []
-        for t, r in zip(times, results):
-            if isinstance(r, media.MediaError):
-                bad.append((t, f"检测未完成：{r}"))
-            elif isinstance(r, BaseException):
-                raise r
-            else:
-                frames.append((t, r))
-        return frames, bad
+        return dict(zip(times, await asyncio.gather(*[one(t) for t in times])))
