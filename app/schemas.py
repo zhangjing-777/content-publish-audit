@@ -1,0 +1,85 @@
+"""接口出入参"""
+from datetime import datetime
+from typing import List, Literal, Optional
+
+from pydantic import BaseModel, Field, model_validator
+
+from app.config import settings
+
+Verdict = Literal["合规", "不合规", "不确定"]
+
+
+class AuditRequest(BaseModel):
+    content_id: Optional[str] = Field(None, max_length=128, description="发布平台自己的内容 ID，原样返回，便于对账")
+    text: Optional[str] = Field(None, description="用户输入的文字")
+    images: List[str] = Field(default_factory=list, description="图片 base64，可带 data:image/...;base64, 前缀")
+    video_urls: List[str] = Field(default_factory=list, description="视频的 http/https 下载地址，由本服务下载")
+
+    # ---------- 审核策略：以下三种方式选一种 ----------
+    # 1. 按 ID（推荐）：只传 strategy_id，不要再传 strategy_type / strategy_contents（同时传返回 422）。
+    #    程序会用 ID 到 strategy-manager 查出类型和内容，需在 .env 配置 STRATEGY_API_URL；
+    #    策略不存在、未启用（不是 on）或内容为空时返回 400。
+    # 2. 直接写：不传 strategy_id，由调用方传 strategy_type + strategy_contents，不查策略服务，适合临时测试。
+    # 3. 都不传：使用内置的默认审核规则（涉黄、涉政、暴恐等）。
+    # 注意：方式 1、2 只按所给策略判断，不会叠加默认规则。
+    strategy_id: Optional[int] = Field(
+        None, description="strategy-manager 中的策略 ID。传了它就不要再传 strategy_type / strategy_contents")
+    strategy_type: str = Field(
+        "", description="策略适用的内容类型，如 text,image,video（与 strategy-manager 中的格式一致）。仅在不用 strategy_id 时填写，与 strategy_contents 一起传")
+    strategy_contents: str = Field(
+        "", description="策略内容，如“禁止出现二维码”。仅在不用 strategy_id 时填写")
+
+    wait_seconds: Optional[float] = Field(
+        None, ge=0, le=600,
+        description="最多同步等待多少秒。默认：不含视频时等 SYNC_WAIT_SECONDS，含视频时不等待",
+    )
+
+    @model_validator(mode="after")
+    def _check(self):
+        if self.text is not None and not self.text.strip():
+            self.text = None
+        if not (self.text or self.images or self.video_urls):
+            raise ValueError("text、images、video_urls 至少要有一个")
+        if self.text and len(self.text) > settings.TEXT_MAX_CHARS:
+            raise ValueError(f"文字超过 {settings.TEXT_MAX_CHARS} 字")
+        if len(self.images) > settings.IMAGE_MAX_COUNT:
+            raise ValueError(f"图片超过 {settings.IMAGE_MAX_COUNT} 张")
+        if len(self.video_urls) > settings.VIDEO_MAX_COUNT:
+            raise ValueError(f"视频超过 {settings.VIDEO_MAX_COUNT} 个")
+        if any(len(u) > 4096 for u in self.video_urls):
+            raise ValueError("视频地址超过 4096 字符")
+        if self.strategy_id is not None and (self.strategy_type or self.strategy_contents):
+            raise ValueError("strategy_id 与 strategy_type/strategy_contents 只能二选一")
+        return self
+
+
+class Violation(BaseModel):
+    """视频中有问题的一段"""
+    start_seconds: float
+    end_seconds: float
+    time: str = Field(description="便于展示的时间，如 00:00:06-00:00:08")
+    result: Literal["不合规", "不确定"]
+    reason: str
+
+
+class AuditItem(BaseModel):
+    type: Literal["text", "image", "video"]
+    index: int = Field(description="同类型内的序号，从 1 开始")
+    video_url: Optional[str] = Field(None, description="视频地址（不含 ? 后的参数，避免泄露签名）")
+    result: Verdict
+    reason: str
+    check_failed: bool = Field(False, description="True 表示检测没有全部完成（模型/文件异常），可重新提交")
+    violations: List[Violation] = Field(default_factory=list, description="仅视频：有问题的时间段，按时间排序")
+    warnings: List[str] = Field(default_factory=list, description="检测范围提示，如视频音频未检测")
+
+
+class AuditResponse(BaseModel):
+    task_id: str
+    content_id: Optional[str] = None
+    status: Literal["processing", "completed"]
+    result: Optional[Verdict] = Field(None, description="总结论，processing 时为 null")
+    reason: Optional[str] = None
+    check_failed: bool = False
+    items: List[AuditItem] = Field(default_factory=list)
+    created_at: Optional[datetime] = None
+    finished_at: Optional[datetime] = None

@@ -1,0 +1,70 @@
+-- 内容发布检测：本项目专用表，不与其他项目共用。
+-- 注意：openGauss 默认（A 兼容）模式下空字符串等同 NULL，所以可能为空的列都不加 NOT NULL。
+
+-- 一、检测任务表：平台每调用一次检测接口，就新增一行。
+-- 用途：1) 平台用 task_id 查询进度和总结论；2) 留痕，可追溯某次内容用什么策略检测、结论是什么。
+CREATE TABLE IF NOT EXISTS publish_audit_tasks (
+    task_id           VARCHAR(32) PRIMARY KEY,
+    content_id        VARCHAR(512),
+    status            VARCHAR(20) NOT NULL,
+    result            VARCHAR(20),
+    reason            TEXT,
+    check_failed      BOOLEAN DEFAULT FALSE,
+    text_content      TEXT,
+    strategy_id       INTEGER,
+    strategy_type     TEXT,
+    strategy_contents TEXT,
+    created_at        TIMESTAMP DEFAULT NOW(),
+    finished_at       TIMESTAMP
+);
+
+-- 二、检测明细表：一次任务里的每个素材（文字、每张图片、每个视频）各一行，通过 task_id 对应任务表。
+-- 用途：说明是哪个素材有问题、问题是什么，视频还包括违规的时间段。任务检测完成时才写入。
+-- 例：一次提交 1 段文字 + 2 张图片 + 1 个视频 = 任务表 1 行 + 明细表 4 行。
+CREATE TABLE IF NOT EXISTS publish_audit_items (
+    id           BIGSERIAL PRIMARY KEY,
+    task_id      VARCHAR(32) NOT NULL,
+    item_type    VARCHAR(10) NOT NULL,
+    item_index   INTEGER NOT NULL,
+    video_url    TEXT,
+    image_sha256 VARCHAR(64),
+    result       VARCHAR(20) NOT NULL,
+    reason       TEXT,
+    check_failed BOOLEAN DEFAULT FALSE,
+    violations   TEXT,
+    warnings     TEXT,
+    created_at   TIMESTAMP DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_publish_audit_tasks_content ON publish_audit_tasks(content_id);
+CREATE INDEX IF NOT EXISTS idx_publish_audit_tasks_status ON publish_audit_tasks(status);
+CREATE INDEX IF NOT EXISTS idx_publish_audit_items_task ON publish_audit_items(task_id);
+
+-- 表和字段注释（写入数据库，用数据库工具查看表结构时可见）
+COMMENT ON TABLE publish_audit_tasks IS '内容发布检测-任务表：每次调用检测接口一行，保存状态和总结论';
+COMMENT ON COLUMN publish_audit_tasks.task_id IS '任务ID，提交检测时生成，平台用它查询结果';
+COMMENT ON COLUMN publish_audit_tasks.content_id IS '发布平台自己的内容ID，由平台传入，可为空，用于对账';
+COMMENT ON COLUMN publish_audit_tasks.status IS '任务状态：processing 检测中 / completed 已完成';
+COMMENT ON COLUMN publish_audit_tasks.result IS '总结论：合规 / 不合规 / 不确定，检测中为空';
+COMMENT ON COLUMN publish_audit_tasks.reason IS '总结论的理由，由各素材的理由汇总而成';
+COMMENT ON COLUMN publish_audit_tasks.check_failed IS '是否有内容没检测完（模型异常、文件损坏、超时、服务重启等），为真时可重新提交';
+COMMENT ON COLUMN publish_audit_tasks.text_content IS '用户提交的文字原文';
+COMMENT ON COLUMN publish_audit_tasks.strategy_id IS '使用的策略ID，来自 strategy-manager；未按ID指定策略时为空';
+COMMENT ON COLUMN publish_audit_tasks.strategy_type IS '检测时使用的策略类型；使用默认审核规则时为空';
+COMMENT ON COLUMN publish_audit_tasks.strategy_contents IS '检测时使用的策略内容快照，之后策略被修改也不影响追溯；使用默认审核规则时为空';
+COMMENT ON COLUMN publish_audit_tasks.created_at IS '任务提交时间';
+COMMENT ON COLUMN publish_audit_tasks.finished_at IS '任务完成时间，检测中为空';
+
+COMMENT ON TABLE publish_audit_items IS '内容发布检测-明细表：任务中每个素材一行，保存单项结论';
+COMMENT ON COLUMN publish_audit_items.id IS '主键ID，自增';
+COMMENT ON COLUMN publish_audit_items.task_id IS '所属任务ID，对应 publish_audit_tasks.task_id';
+COMMENT ON COLUMN publish_audit_items.item_type IS '素材类型：text 文字 / image 图片 / video 视频';
+COMMENT ON COLUMN publish_audit_items.item_index IS '同类素材中的序号，从1开始，如第2张图片为2';
+COMMENT ON COLUMN publish_audit_items.video_url IS '视频地址，仅视频有值；不含问号后的参数，避免保存签名';
+COMMENT ON COLUMN publish_audit_items.image_sha256 IS '图片文件的SHA-256，仅图片有值，用于核对是否同一张图；不保存图片本身';
+COMMENT ON COLUMN publish_audit_items.result IS '该素材的结论：合规 / 不合规 / 不确定';
+COMMENT ON COLUMN publish_audit_items.reason IS '该素材的结论理由';
+COMMENT ON COLUMN publish_audit_items.check_failed IS '该素材是否没检测完，含义同任务表';
+COMMENT ON COLUMN publish_audit_items.violations IS '视频的问题时间段，JSON数组，含起止秒数、结论和理由；非视频为空数组';
+COMMENT ON COLUMN publish_audit_items.warnings IS '检测范围提示，JSON数组，如抽帧间隔、音频未检测';
+COMMENT ON COLUMN publish_audit_items.created_at IS '明细写入时间';
