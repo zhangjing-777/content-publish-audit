@@ -83,3 +83,19 @@ class AuditResponse(BaseModel):
     items: List[AuditItem] = Field(default_factory=list)
     created_at: Optional[datetime] = None
     finished_at: Optional[datetime] = None
+
+
+class ReviewFile(BaseModel):
+    type: Literal["image", "video"]
+    index: int = Field(description="对应 items 中同类型的第几个")
+    second: Optional[float] = Field(None, description="仅视频截图：在视频中的秒数")
+    time: Optional[str] = Field(None, description="仅视频截图：便于展示的时间，如 00:00:06")
+    url: str = Field(description="临时查看链接（不含主机名），过期后重新调用本接口获取")
+    content_type: str
+    size_bytes: int
+    expires_at: datetime = Field(description="文件到期删除的时间，不是链接的过期时间")
+
+
+class ReviewResponse(AuditResponse):
+    text: Optional[str] = Field(None, description="用户提交的文字原文")
+    files: List[ReviewFile] = Field(default_factory=list, description="图片和视频违规截图；已到期或未留存时为空")

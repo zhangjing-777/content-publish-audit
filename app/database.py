@@ -1,8 +1,8 @@
-"""OpenGauss 读写（psycopg v3 连接池，与现有项目一致）。只操作本项目自己的两张表。"""
+"""OpenGauss 读写（psycopg v3 连接池，与现有项目一致）。只操作本项目自己的表。"""
 import json
 import logging
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
@@ -109,6 +109,50 @@ class Database:
             for r in rows
         ]
         return AuditResponse(**task, items=items)
+
+    # ------------------------------------------------------------ 审核留存
+
+    async def get_review_info(self, task_id: str) -> Tuple[Optional[str], List[dict]]:
+        """返回 (文字原文, 未到期的留存文件)"""
+        async with self.pool.connection() as conn:
+            cur = await conn.execute("SELECT text_content FROM publish_audit_tasks WHERE task_id = %s", (task_id,))
+            task = await cur.fetchone()
+            cur = await conn.execute(
+                """
+                SELECT id, item_type, item_index, second, content_type, size_bytes, expires_at
+                FROM publish_audit_files WHERE task_id = %s AND expires_at > NOW()
+                ORDER BY item_type, item_index, second, id
+                """, (task_id,))
+            return (task or {}).get("text_content"), await cur.fetchall()
+
+    async def add_file(self, task_id: str, item_type: str, item_index: int, second: Optional[float], path: str,
+                       content_type: str, size: int, keep_days: int) -> int:
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                """
+                INSERT INTO publish_audit_files
+                    (task_id, item_type, item_index, second, path, content_type, size_bytes, expires_at)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, NOW() + CAST(%s AS INTERVAL))
+                RETURNING id
+                """, (task_id, item_type, item_index, second, path, content_type, size, f"{keep_days} days"))
+            return (await cur.fetchone())["id"]
+
+    async def get_file(self, file_id: int) -> Optional[dict]:
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT path, content_type FROM publish_audit_files WHERE id = %s AND expires_at > NOW()", (file_id,))
+            return await cur.fetchone()
+
+    async def expired_files(self, after_id: int) -> List[dict]:
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT id, path FROM publish_audit_files WHERE expires_at <= NOW() AND id > %s ORDER BY id LIMIT 500",
+                (after_id,))
+            return await cur.fetchall()
+
+    async def delete_file(self, file_id: int):
+        async with self.pool.connection() as conn:
+            await conn.execute("DELETE FROM publish_audit_files WHERE id = %s", (file_id,))
 
     async def fail_interrupted(self) -> int:
         """服务启动时，把上次进程退出时没跑完的任务标为不确定"""

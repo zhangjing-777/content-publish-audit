@@ -13,11 +13,15 @@ from fastapi import HTTPException
 from app import media
 from app.config import settings
 from app.database import Database
+from app.evidence import Evidence, EvidenceStore
 from app.llm import Check, Finding, LLMAuditor, Strategy, fmt_time, image_budget
 from app.schemas import AuditItem, AuditRequest, AuditResponse, Violation
 from app.strategy import fetch_strategy
 
 logger = logging.getLogger(__name__)
+
+# (结论, 提示, 问题时间段, 问题截图)
+VideoOutcome = Tuple[Check, List[str], List[Violation], List[Tuple[float, bytes]]]
 
 TYPE_NAMES = {"text": "文字", "image": "图片", "video": "视频"}
 
@@ -84,7 +88,8 @@ def merge_findings(findings: List[Finding], gap: float) -> List[Violation]:
 
 
 class AuditService:
-    def __init__(self, db: Database, llm: LLMAuditor):
+    def __init__(self, db: Database, llm: LLMAuditor, evidence: EvidenceStore):
+        self.evidence = evidence
         self.db = db
         self.llm = llm
         self.running: Dict[str, asyncio.Task] = {}
@@ -146,9 +151,11 @@ class AuditService:
         outcomes = await asyncio.gather(*futures, return_exceptions=True)
 
         items = []
+        keep: List[Evidence] = []  # 留给审核界面查看的图片和截图
         for (type_, index, video_url, _), outcome in zip(jobs, outcomes):
             warnings: List[str] = []
             violations: List[Violation] = []
+            shots: List[Tuple[float, bytes]] = []
             if isinstance(outcome, media.MediaError):
                 check = Check("不确定", f"检测未完成：{outcome}", failed=True)
             elif isinstance(outcome, asyncio.CancelledError):
@@ -158,10 +165,13 @@ class AuditService:
                 check = Check("不确定", f"检测未完成：内部错误 {type(outcome).__name__}", failed=True)
             else:
                 check, warnings, *rest = outcome
-                violations = rest[0] if rest else []
+                violations, shots = rest if rest else ([], [])
             items.append(AuditItem(type=type_, index=index, video_url=video_url, result=check.result,
                                    reason=check.reason, check_failed=check.failed,
                                    violations=violations, warnings=warnings))
+            if type_ == "image":
+                keep.append(Evidence("image", index, check.result, images[index - 1]))
+            keep += [Evidence("video", index, check.result, jpeg, second) for second, jpeg in shots]
 
         total = summarize([
             (TYPE_NAMES[i.type] + ("" if i.type == "text" else str(i.index)),
@@ -170,6 +180,8 @@ class AuditService:
         resp = AuditResponse(task_id=task_id, content_id=req.content_id, status="completed", result=total.result,
                              reason=total.reason, check_failed=total.failed, items=items)
         hashes = {i: hashlib.sha256(raw).hexdigest() for i, raw in enumerate(images, 1)}
+        # 先存文件再标记完成，审核界面看到结论时图片已经可以查看
+        await self.evidence.save(task_id, keep)
         saved = await self._save(resp, hashes)
         logger.info("任务 %s 完成: %s", task_id, total.result)
         return saved
@@ -201,14 +213,14 @@ class AuditService:
         checks = await asyncio.gather(*[self.llm.check_image(jpeg, strategy) for _, jpeg in parts])
         return summarize([(label, c) for (label, _), c in zip(parts, checks)]), warnings
 
-    async def _audit_video(self, url: str, strategy: Strategy) -> Tuple[Check, List[str], List[Violation]]:
+    async def _audit_video(self, url: str, strategy: Strategy) -> VideoOutcome:
         async with self._video_jobs:
             with tempfile.TemporaryDirectory(prefix="publish-audit-") as tmp:
                 path = await asyncio.to_thread(media.download_video, url, Path(tmp) / "video")
                 return await self._audit_video_file(path, strategy)
 
     async def _audit_video_file(
-            self, path: Path, strategy: Strategy) -> Tuple[Check, List[str], List[Violation]]:
+            self, path: Path, strategy: Strategy) -> VideoOutcome:
         info = await asyncio.to_thread(media.probe_video, path)
         times, interval = media.frame_times(info.duration)
 
@@ -262,10 +274,24 @@ class AuditService:
             detail = summarize([r for r in reasons if r[1].reason]).reason if any(r[1].reason for r in reasons) else ""
             lines.append("合规理由：" + ("\n" if "\n" in detail else "") + (detail or "未发现违规内容"))
             lines.append(f"（共抽检 {len(times)} 张画面，结合前后文判断）")
-            return Check("合规", "\n".join(lines)), warnings, []
+            return Check("合规", "\n".join(lines)), warnings, [], []
         total = summarize([(v.time, Check(v.result, v.reason)) for v in violations])
         total.failed = failed
-        return total, warnings, violations
+        return total, warnings, violations, await self._screenshots(path, times, violations)
+
+    async def _screenshots(self, path: Path, times: List[float],
+                           violations: List[Violation]) -> List[Tuple[float, bytes]]:
+        """截取问题时间段的画面供人工查看：每段最多 3 张（首、中、尾），每个视频最多 30 张"""
+        if not settings.EVIDENCE_ENABLED:
+            return []
+        picks: List[float] = []
+        for v in sorted(violations, key=lambda x: x.result != "不合规"):  # 数量有限，优先不合规的
+            inside = [t for t in times if v.start_seconds <= t <= v.end_seconds]
+            for t in [inside[0], inside[len(inside) // 2], inside[-1]] if inside else []:
+                if t not in picks:
+                    picks.append(t)
+        shots = await self._extract(path, sorted(picks[:30]), {}, settings.IMAGE_MAX_BYTES)
+        return [(t, jpeg) for t, jpeg in shots.items() if isinstance(jpeg, bytes)]
 
     async def _extract(self, path: Path, times: List[float], cache: Dict[float, Union[bytes, media.MediaError]],
                        max_bytes: int) -> Dict[float, Union[bytes, media.MediaError]]:

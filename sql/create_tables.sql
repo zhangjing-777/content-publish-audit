@@ -36,6 +36,23 @@ CREATE TABLE IF NOT EXISTS publish_audit_items (
     created_at   TIMESTAMP DEFAULT NOW()
 );
 
+-- 三、留存文件表：审核界面要查看的图片和视频截图，每个文件一行。
+-- 文件本身存在服务器目录里，这里只记位置；到期后文件和本行一起删除，前两张表的记录保留。
+CREATE TABLE IF NOT EXISTS publish_audit_files (
+    id           BIGSERIAL PRIMARY KEY,
+    task_id      VARCHAR(32) NOT NULL,
+    item_type    VARCHAR(10) NOT NULL,
+    item_index   INTEGER NOT NULL,
+    second       DOUBLE PRECISION,
+    path         TEXT NOT NULL,
+    content_type VARCHAR(50) NOT NULL,
+    size_bytes   BIGINT NOT NULL,
+    expires_at   TIMESTAMP NOT NULL,
+    created_at   TIMESTAMP DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_publish_audit_files_task ON publish_audit_files(task_id);
+CREATE INDEX IF NOT EXISTS idx_publish_audit_files_expires ON publish_audit_files(expires_at);
 CREATE INDEX IF NOT EXISTS idx_publish_audit_tasks_content ON publish_audit_tasks(content_id);
 CREATE INDEX IF NOT EXISTS idx_publish_audit_tasks_status ON publish_audit_tasks(status);
 CREATE INDEX IF NOT EXISTS idx_publish_audit_items_task ON publish_audit_items(task_id);
@@ -68,3 +85,15 @@ COMMENT ON COLUMN publish_audit_items.check_failed IS '该素材是否没检测�
 COMMENT ON COLUMN publish_audit_items.violations IS '视频的问题时间段，JSON数组，含起止秒数、结论和理由；非视频为空数组';
 COMMENT ON COLUMN publish_audit_items.warnings IS '检测范围提示，JSON数组，如抽帧间隔、音频未检测';
 COMMENT ON COLUMN publish_audit_items.created_at IS '明细写入时间';
+
+COMMENT ON TABLE publish_audit_files IS '内容发布检测-留存文件表：审核界面查看的图片和视频截图，每个文件一行，到期删除';
+COMMENT ON COLUMN publish_audit_files.id IS '主键ID，自增';
+COMMENT ON COLUMN publish_audit_files.task_id IS '所属任务ID，对应 publish_audit_tasks.task_id';
+COMMENT ON COLUMN publish_audit_files.item_type IS '素材类型：image 图片 / video 视频截图';
+COMMENT ON COLUMN publish_audit_files.item_index IS '同类素材中的序号，与明细表的 item_index 一致';
+COMMENT ON COLUMN publish_audit_files.second IS '截图在视频中的秒数，仅视频有值';
+COMMENT ON COLUMN publish_audit_files.path IS '相对留存目录的路径，换磁盘时不用改';
+COMMENT ON COLUMN publish_audit_files.content_type IS '文件类型，如 image/jpeg';
+COMMENT ON COLUMN publish_audit_files.size_bytes IS '文件大小（字节）';
+COMMENT ON COLUMN publish_audit_files.expires_at IS '到期时间：有问题的默认 180 天，合规的默认 7 天';
+COMMENT ON COLUMN publish_audit_files.created_at IS '写入时间';

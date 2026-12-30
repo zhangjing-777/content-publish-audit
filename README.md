@@ -8,7 +8,7 @@
 |---|---|
 | 检测策略 | 直接调用 `strategy-manager` 的 `GET /api/strategies/{id}` |
 | 大模型判断 | 调用 vLLM 上的 Qwen3.6-35B-A3B，`app/prompt.py` 原样拷自该项目，压缩、重试、节流参数也相同 |
-| 数据库 | 同一个 OpenGauss，新建 `publish_audit_tasks`、`publish_audit_items` 两张表，不读写其他项目的表 |
+| 数据库 | 同一个 OpenGauss，新建 `publish_audit_tasks`、`publish_audit_items`、`publish_audit_files` 三张表，不读写其他项目的表 |
 
 没有直接调用现有的 `/cds_url_audit`：它只接收网页 URL、要先经过爬虫截图，并且只返回成功/失败数量，不返回结论和理由。
 
@@ -28,6 +28,7 @@ LLM_API_KEY=
 LLM_ENABLE_THINKING=false
 STRATEGY_API_URL=http://<IP>/api/strategy_manager
 VIDEO_ALLOWED_HOSTS=
+EVIDENCE_DIR=./evidence
 ```
 
 `STRATEGY_API_URL` 只填到服务前缀，程序会自动拼 `/api/strategies/{id}`。其他可调参数见 `app/config.py`。
@@ -40,7 +41,7 @@ docker compose up -d --build
 
 - 只能单进程、单副本运行：运行中的任务在进程内存里，启动时会把未完成的任务标为“不确定”。
 - 前面如果有 nginx，要调大 `client_max_body_size`（base64 会让图片体积增加约 1/3），`proxy_read_timeout` 要大于 `SYNC_WAIT_SECONDS`（默认 50 秒）。
-- 与现有服务一样没有鉴权，请只在内网开放。
+- 默认没有鉴权，请只在内网开放。审核详情能看到违规图片，需要限制时可在 `.env` 配置 `REVIEW_API_KEY`。
 
 ## 视频怎么传
 
@@ -105,6 +106,37 @@ docker compose up -d --build
 
 平台侧建议：`合规` 放行，`不合规` 拦截并展示理由，`不确定` 转人工。
 
+## 审核留存
+
+供审核界面查看有问题的内容。文件存在服务器目录里，数据库表 `publish_audit_files` 只记位置。
+
+| 内容 | 存什么 | 保留 |
+|---|---|---|
+| 不合规、不确定的图片 | 原图 | 180 天 |
+| 合规的图片 | 压缩图 | 7 天 |
+| 不合规、不确定的视频 | 问题时间点的截图，每段最多 3 张，每个视频最多 30 张 | 180 天 |
+| 合规的视频 | 不存 | - |
+
+- **存放位置**：`.env` 的 `EVIDENCE_DIR`，默认是项目目录下的 `./evidence`。
+- **换磁盘或服务器**：停服务，把整个目录搬到新位置，修改 `EVIDENCE_DIR`，再 `docker compose up -d`。数据库不用改。
+- **到期清理**：启动时和之后每 24 小时各清理一次，只删文件，检测记录和文字结论保留。
+- **磁盘保护**：剩余空间低于 `EVIDENCE_MIN_FREE_GB`（默认 5）就暂停留存并记录错误日志，检测照常。
+- 其他可调参数：`EVIDENCE_KEEP_DAYS_BAD`、`EVIDENCE_KEEP_DAYS_OK`、`EVIDENCE_LINK_SECONDS`、`EVIDENCE_ENABLED`。
+
+### 审核详情 `GET /api/v1/audits/{task_id}/review`
+
+默认直接调用。如果 `.env` 配置了 `REVIEW_API_KEY`（至少 16 位），请求头要带上 `X-Review-Key`，这时应由审核界面的后端调用，不要把密钥放进浏览器。
+
+返回内容在“查询结果”的基础上，多了文字原文 `text` 和文件列表 `files`：
+
+```json
+{"type": "video", "index": 1, "second": 6.0, "time": "00:00:06",
+ "url": "/api/content-publish-audit/api/v1/files/12?expires=1767089400&sign=……",
+ "content_type": "image/jpeg", "size_bytes": 84213, "expires_at": "2027-06-28T10:05:15"}
+```
+
+`url` 前面加上主机名就能直接放进 `<img>`，默认 10 分钟后失效，失效后重新调用本接口。服务重启后旧链接也会失效。
+
 ## 检测方式和限制
 
 - **文字**：超过 4000 字分段检测，段间重叠 200 字。
@@ -116,7 +148,7 @@ docker compose up -d --build
   - 大小：每批还受 `LLM_MAX_REQUEST_KB`（默认 900KB）限制，画面复杂时自动减少每批张数（至少 4 张），各批结果合并到同一个 `task_id`。模型网关的上限调大后，把它一起调大，前后文更完整、检测更快。
   - vLLM 的 `--limit-mm-per-prompt` 如果设置过，图片数不能小于 `VIDEO_FRAMES_PER_REQUEST`。
 - **视频的音频目前不检测**，现有项目里没有语音识别能力。
-- 库里保存文字原文、图片 SHA-256、视频地址（不含参数）、结论和理由，不保存图片内容。
+- 库里保存文字原文、图片 SHA-256、视频地址（不含参数）、结论和理由；图片和违规截图存在目录里，见“审核留存”。
 
 ## 测试
 

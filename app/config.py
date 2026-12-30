@@ -61,6 +61,16 @@ class Settings(BaseSettings):
     VIDEO_FRAMES_OVERLAP: int = 2       # 相邻两次重叠的画面数，避免动作被切断
     VIDEO_FRAME_LONG_SIDE: int = 1280   # 视频画面的长边上限
 
+    # ---------- 审核留存（图片和视频违规截图） ----------
+    # 服务器上的存放目录由 .env 的 EVIDENCE_DIR 指定（见 docker-compose.yml），挂载到容器内的这个目录
+    EVIDENCE_ENABLED: bool = True
+    EVIDENCE_PATH: str = "evidence"
+    EVIDENCE_KEEP_DAYS_BAD: int = Field(180, ge=1)  # 不合规、不确定的保留天数
+    EVIDENCE_KEEP_DAYS_OK: int = Field(7, ge=1)     # 合规的保留天数
+    EVIDENCE_MIN_FREE_GB: float = 5                 # 磁盘剩余低于它就暂停留存，检测照常
+    EVIDENCE_LINK_SECONDS: int = Field(600, ge=10)  # 查看链接的有效时间
+    REVIEW_API_KEY: str = ""  # 可选。填了（至少 16 位），查看审核详情就要带它；留空则不校验
+
     # ---------- 任务 ----------
     SYNC_WAIT_SECONDS: float = 50      # 不含视频时，接口默认最多同步等待多久
     TASK_TIMEOUT_SECONDS: float = 1800
@@ -73,6 +83,8 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _check(self):
+        if self.REVIEW_API_KEY and len(self.REVIEW_API_KEY) < 16:
+            raise ValueError("REVIEW_API_KEY 至少 16 位")
         if not 0 <= self.TEXT_CHUNK_OVERLAP < self.TEXT_CHUNK_CHARS:
             raise ValueError("TEXT_CHUNK_OVERLAP 必须小于 TEXT_CHUNK_CHARS")
         if self.VIDEO_FRAME_INTERVAL <= 0 or self.VIDEO_MAX_FRAMES < 2 \

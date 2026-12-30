@@ -6,4 +6,7 @@ services:
       - .env
     ports:
       - "8301:8000"
+    volumes:
+      # 审核留存文件。换磁盘或服务器：搬走目录，再在 .env 里改 EVIDENCE_DIR，默认存在项目目录下
+      - ${EVIDENCE_DIR:-./evidence}:/app/evidence
     restart: unless-stopped
