@@ -25,7 +25,7 @@ SAMPLE_VIDEO_URL = "http://172.18.0.169:8204/test.mp4"
 AUDIT_EXAMPLES = {
     "text_ok": {
         "summary": "1. 文字：正常内容（预期 合规）",
-        "description": "可直接执行。不传策略时使用内置默认审核规则。",
+        "description": "可直接执行。不传策略时，按审核管理中关联的策略检测；没有关联时用内置默认规则。",
         "value": {"content_id": "test-text-ok", "text": "周六下午三点，社区图书馆举办读书会，欢迎参加。"},
     },
     "text_bad": {
@@ -54,7 +54,7 @@ AUDIT_EXAMPLES = {
     },
     "strategy": {
         "summary": "6. 指定审核策略",
-        "description": "strategy_id 是策略管理里的策略 ID，必须存在且已启用。指定后只按该策略判断，不再叠加默认规则。",
+        "description": "strategy_id 是策略管理里的策略 ID，必须存在且已启用。指定后只按该策略判断，不再叠加关联的策略和默认规则。",
         "value": {"content_id": "test-strategy", "text": "周六下午三点，社区图书馆举办读书会，欢迎参加。", "strategy_id": 1},
     },
 }

@@ -51,6 +51,19 @@ CREATE TABLE IF NOT EXISTS publish_audit_files (
     created_at   TIMESTAMP DEFAULT NOW()
 );
 
+-- 四、策略关联表：审核管理中给文字、图片、视频各自选了策略库里的哪几条策略，每条关联一行。
+-- 只记策略 ID，策略内容始终以策略库为准；取消关联不会删除策略，也不影响其他业务。
+CREATE TABLE IF NOT EXISTS publish_audit_strategy_bindings (
+    id           BIGSERIAL PRIMARY KEY,
+    content_type VARCHAR(10) NOT NULL,
+    strategy_id  INTEGER NOT NULL,
+    enabled      BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at   TIMESTAMP DEFAULT NOW(),
+    updated_at   TIMESTAMP DEFAULT NOW(),
+    UNIQUE (content_type, strategy_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_publish_audit_tasks_created ON publish_audit_tasks(created_at);
 CREATE INDEX IF NOT EXISTS idx_publish_audit_files_task ON publish_audit_files(task_id);
 CREATE INDEX IF NOT EXISTS idx_publish_audit_files_expires ON publish_audit_files(expires_at);
 CREATE INDEX IF NOT EXISTS idx_publish_audit_tasks_content ON publish_audit_tasks(content_id);
@@ -66,9 +79,9 @@ COMMENT ON COLUMN publish_audit_tasks.result IS '总结论：合规 / 不合规 
 COMMENT ON COLUMN publish_audit_tasks.reason IS '总结论的理由，由各素材的理由汇总而成';
 COMMENT ON COLUMN publish_audit_tasks.check_failed IS '是否有内容没检测完（模型异常、文件损坏、超时、服务重启等），为真时可重新提交';
 COMMENT ON COLUMN publish_audit_tasks.text_content IS '用户提交的文字原文';
-COMMENT ON COLUMN publish_audit_tasks.strategy_id IS '使用的策略ID，来自 strategy-manager；未按ID指定策略时为空';
+COMMENT ON COLUMN publish_audit_tasks.strategy_id IS '使用的策略ID，来自 strategy-manager；请求中没有指定策略ID时为空';
 COMMENT ON COLUMN publish_audit_tasks.strategy_type IS '检测时使用的策略类型；使用默认审核规则时为空';
-COMMENT ON COLUMN publish_audit_tasks.strategy_contents IS '检测时使用的策略内容快照，之后策略被修改也不影响追溯；使用默认审核规则时为空';
+COMMENT ON COLUMN publish_audit_tasks.strategy_contents IS '检测时使用的策略内容快照，之后策略被修改也不影响追溯；按审核管理的关联检测时，分文字、图片、视频记录；使用默认审核规则时为空';
 COMMENT ON COLUMN publish_audit_tasks.created_at IS '任务提交时间';
 COMMENT ON COLUMN publish_audit_tasks.finished_at IS '任务完成时间，检测中为空';
 
@@ -97,3 +110,11 @@ COMMENT ON COLUMN publish_audit_files.content_type IS '文件类型，如 image/
 COMMENT ON COLUMN publish_audit_files.size_bytes IS '文件大小（字节）';
 COMMENT ON COLUMN publish_audit_files.expires_at IS '到期时间：有问题的默认 180 天，合规的默认 7 天';
 COMMENT ON COLUMN publish_audit_files.created_at IS '写入时间';
+
+COMMENT ON TABLE publish_audit_strategy_bindings IS '内容发布检测-策略关联表：文字、图片、视频各自使用策略库中的哪些策略';
+COMMENT ON COLUMN publish_audit_strategy_bindings.id IS '主键ID，自增';
+COMMENT ON COLUMN publish_audit_strategy_bindings.content_type IS '内容类型：text 文字 / image 图片 / video 视频';
+COMMENT ON COLUMN publish_audit_strategy_bindings.strategy_id IS '策略库（strategy-manager）中的策略ID';
+COMMENT ON COLUMN publish_audit_strategy_bindings.enabled IS '是否启用这条关联；停用只影响内容发布检测';
+COMMENT ON COLUMN publish_audit_strategy_bindings.created_at IS '关联时间';
+COMMENT ON COLUMN publish_audit_strategy_bindings.updated_at IS '最近一次启用或停用的时间';

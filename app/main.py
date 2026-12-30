@@ -1,20 +1,20 @@
 """内容发布检测服务：供内容发布平台在发布前调用"""
 import asyncio
-import hmac
 import logging
 from contextlib import asynccontextmanager
-from typing import Annotated, Optional
+from typing import Annotated
 
-from fastapi import Body, FastAPI, Header, HTTPException, Request, Response
+from fastapi import Body, FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 
+from app.admin import router as admin_router
 from app.config import settings
 from app.database import Database
 from app.evidence import EvidenceStore
 from app.examples import AUDIT_DESCRIPTION, AUDIT_EXAMPLES
-from app.llm import LLMAuditor, fmt_time
-from app.schemas import AuditRequest, AuditResponse, ReviewFile, ReviewResponse
+from app.llm import LLMAuditor
+from app.schemas import AuditRequest, AuditResponse
 from app.service import AuditService
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -44,6 +44,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(root_path="/api/content-publish-audit", title="内容发布检测 API", version="1.0.0", lifespan=lifespan)
+app.include_router(admin_router)  # 要先于 /audits/{task_id} 注册，否则 /audits/stats 会被当成任务 ID
 
 
 @app.exception_handler(RequestValidationError)
@@ -81,24 +82,6 @@ async def get_audit(task_id: str, request: Request):
     if result is None:
         raise HTTPException(404, "任务不存在")
     return result
-
-
-@app.get("/api/v1/audits/{task_id}/review", response_model=ReviewResponse, summary="审核详情（含原文、图片和违规截图）")
-async def review_audit(task_id: str, request: Request,
-                       x_review_key: Annotated[Optional[str], Header(description="仅在服务配置了 REVIEW_API_KEY 时需要")] = None):
-    """供审核界面使用。返回的图片链接是临时的，过期后重新调用即可。"""
-    if settings.REVIEW_API_KEY and not hmac.compare_digest((x_review_key or "").encode(), settings.REVIEW_API_KEY.encode()):
-        raise HTTPException(401, "审核密钥不正确")
-    service: AuditService = request.app.state.service
-    result = await service.get(task_id)
-    if result is None:
-        raise HTTPException(404, "任务不存在")
-    text, rows = await service.db.get_review_info(task_id)
-    files = [ReviewFile(type=r["item_type"], index=r["item_index"], second=r["second"],
-                        time=None if r["second"] is None else fmt_time(r["second"]),
-                        url=app.root_path + service.evidence.link(r["id"]), content_type=r["content_type"],
-                        size_bytes=r["size_bytes"], expires_at=r["expires_at"]) for r in rows]
-    return ReviewResponse(**result.model_dump(), text=text, files=files)
 
 
 @app.get("/api/v1/files/{file_id}", summary="查看留存文件（临时链接）", response_class=FileResponse)

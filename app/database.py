@@ -1,8 +1,9 @@
 """OpenGauss 读写（psycopg v3 连接池，与现有项目一致）。只操作本项目自己的表。"""
 import json
 import logging
+from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
@@ -13,7 +14,17 @@ from app.schemas import AuditItem, AuditRequest, AuditResponse
 
 logger = logging.getLogger(__name__)
 
+BEIJING = timezone(timedelta(hours=8))
+STATE_SQL = """CASE WHEN t.status = 'processing' THEN '检测中'
+    WHEN t.result = '不确定' AND t.check_failed THEN '检测未完成' ELSE t.result END"""
+BINDING_COLUMNS = "id, content_type, strategy_id, enabled"
+
 SCHEMA_FILE = Path(__file__).resolve().parent.parent / "sql" / "create_tables.sql"
+
+
+def _beijing(row: dict) -> dict:
+    """数据库里的时间不带时区、按数据库自己的时区记录；查询时转成带时区的，这里统一成北京时间"""
+    return {k: v.astimezone(BEIJING) if isinstance(v, datetime) else v for k, v in row.items()}
 
 
 class Database:
@@ -89,7 +100,8 @@ class Database:
         async with self.pool.connection() as conn:
             cur = await conn.execute(
                 """
-                SELECT task_id, content_id, status, result, reason, check_failed, created_at, finished_at
+                SELECT task_id, content_id, status, result, reason, check_failed,
+                       CAST(created_at AS TIMESTAMPTZ) AS created_at, CAST(finished_at AS TIMESTAMPTZ) AS finished_at
                 FROM publish_audit_tasks WHERE task_id = %s
                 """, (task_id,))
             task = await cur.fetchone()
@@ -108,7 +120,92 @@ class Database:
                       warnings=json.loads(r["warnings"] or "[]"))
             for r in rows
         ]
-        return AuditResponse(**task, items=items)
+        return AuditResponse(**_beijing(task), items=items)
+
+    # ------------------------------------------------------------ 记录列表和统计
+
+    @staticmethod
+    def _where(filters, state: Optional[str] = None) -> Tuple[str, List[Any]]:
+        parts, args = ["1 = 1"], []
+        if filters.start_date:
+            parts.append("t.created_at >= %s")  # 带时区的时间，由数据库换算
+            args.append(datetime.combine(filters.start_date, time(), BEIJING))
+        if filters.end_date:
+            parts.append("t.created_at < %s")
+            args.append(datetime.combine(filters.end_date, time(), BEIJING) + timedelta(days=1))
+        if filters.content_id:
+            parts.append("strpos(t.content_id, %s) > 0")
+            args.append(filters.content_id.replace("\x00", ""))
+        if filters.type:
+            parts.append("EXISTS (SELECT 1 FROM publish_audit_items i WHERE i.task_id = t.task_id AND i.item_type = %s)")
+            args.append(filters.type)
+        if state:
+            parts.append(f"{STATE_SQL} = %s")
+            args.append(state)
+        return " AND ".join(parts), args
+
+    async def count_by_state(self, filters) -> Dict[str, int]:
+        where, args = self._where(filters)
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                f"SELECT {STATE_SQL} AS state, COUNT(*) AS n FROM publish_audit_tasks t WHERE {where} GROUP BY {STATE_SQL}",
+                args)
+            return {r["state"]: r["n"] for r in await cur.fetchall()}
+
+    async def list_tasks(self, filters, state: Optional[str], page: int, page_size: int) -> Tuple[int, List[dict]]:
+        where, args = self._where(filters, state)
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(f"SELECT COUNT(*) AS n FROM publish_audit_tasks t WHERE {where}", args)
+            total = (await cur.fetchone())["n"]
+            cur = await conn.execute(
+                f"""
+                SELECT t.task_id, t.content_id, {STATE_SQL} AS state, SUBSTR(t.reason, 1, 200) AS reason,
+                       SUBSTR(t.text_content, 1, 100) AS text,
+                       CAST(t.created_at AS TIMESTAMPTZ) AS created_at, CAST(t.finished_at AS TIMESTAMPTZ) AS finished_at
+                FROM publish_audit_tasks t WHERE {where}
+                ORDER BY t.created_at DESC, t.task_id LIMIT %s OFFSET %s
+                """, [*args, page_size, (page - 1) * page_size])
+            rows = await cur.fetchall()
+            types: Dict[str, set] = {r["task_id"]: {"text"} if r["text"] else set() for r in rows}
+            if rows:
+                marks = ", ".join(["%s"] * len(rows))
+                cur = await conn.execute(
+                    f"SELECT DISTINCT task_id, item_type FROM publish_audit_items WHERE task_id IN ({marks})", list(types))
+                for r in await cur.fetchall():
+                    types[r["task_id"]].add(r["item_type"])
+        for r in rows:
+            r["types"] = [t for t in ("text", "image", "video") if t in types[r["task_id"]]]
+        return total, [_beijing(r) for r in rows]
+
+    # ------------------------------------------------------------ 策略关联
+
+    async def _fetch(self, query: str, *args) -> List[dict]:
+        async with self.pool.connection() as conn:
+            return await (await conn.execute(query, args)).fetchall()
+
+    async def list_bindings(self) -> List[dict]:
+        return await self._fetch(
+            f"SELECT {BINDING_COLUMNS} FROM publish_audit_strategy_bindings ORDER BY content_type, id")
+
+    async def get_binding(self, binding_id: int) -> Optional[dict]:
+        rows = await self._fetch(
+            f"SELECT {BINDING_COLUMNS} FROM publish_audit_strategy_bindings WHERE id = %s", binding_id)
+        return rows[0] if rows else None
+
+    async def add_binding(self, content_type: str, strategy_id: int, enabled: bool) -> dict:
+        return (await self._fetch(
+            f"""INSERT INTO publish_audit_strategy_bindings (content_type, strategy_id, enabled)
+                VALUES (%s, %s, %s) RETURNING {BINDING_COLUMNS}""", content_type, strategy_id, enabled))[0]
+
+    async def set_binding_enabled(self, binding_id: int, enabled: bool) -> Optional[dict]:
+        rows = await self._fetch(
+            f"""UPDATE publish_audit_strategy_bindings SET enabled = %s, updated_at = NOW()
+                WHERE id = %s RETURNING {BINDING_COLUMNS}""", enabled, binding_id)
+        return rows[0] if rows else None
+
+    async def delete_binding(self, binding_id: int) -> bool:
+        return bool(await self._fetch(
+            "DELETE FROM publish_audit_strategy_bindings WHERE id = %s RETURNING id", binding_id))
 
     # ------------------------------------------------------------ 审核留存
 
@@ -119,11 +216,12 @@ class Database:
             task = await cur.fetchone()
             cur = await conn.execute(
                 """
-                SELECT id, item_type, item_index, second, content_type, size_bytes, expires_at
+                SELECT id, item_type, item_index, second, content_type, size_bytes,
+                       CAST(expires_at AS TIMESTAMPTZ) AS expires_at
                 FROM publish_audit_files WHERE task_id = %s AND expires_at > NOW()
                 ORDER BY item_type, item_index, second, id
                 """, (task_id,))
-            return (task or {}).get("text_content"), await cur.fetchall()
+            return (task or {}).get("text_content"), [_beijing(r) for r in await cur.fetchall()]
 
     async def add_file(self, task_id: str, item_type: str, item_index: int, second: Optional[float], path: str,
                        content_type: str, size: int, keep_days: int) -> int:

@@ -8,7 +8,7 @@
 |---|---|
 | 检测策略 | 直接调用 `strategy-manager` 的 `GET /api/strategies/{id}` |
 | 大模型判断 | 调用 vLLM 上的 Qwen3.6-35B-A3B，`app/prompt.py` 原样拷自该项目，压缩、重试、节流参数也相同 |
-| 数据库 | 同一个 OpenGauss，新建 `publish_audit_tasks`、`publish_audit_items`、`publish_audit_files` 三张表，不读写其他项目的表 |
+| 数据库 | 同一个 OpenGauss，新建 `publish_audit_tasks`、`publish_audit_items`、`publish_audit_files`、`publish_audit_strategy_bindings` 四张表，不读写其他项目的表 |
 
 没有直接调用现有的 `/cds_url_audit`：它只接收网页 URL、要先经过爬虫截图，并且只返回成功/失败数量，不返回结论和理由。
 
@@ -41,7 +41,7 @@ docker compose up -d --build
 
 - 只能单进程、单副本运行：运行中的任务在进程内存里，启动时会把未完成的任务标为“不确定”。
 - 前面如果有 nginx，要调大 `client_max_body_size`（base64 会让图片体积增加约 1/3），`proxy_read_timeout` 要大于 `SYNC_WAIT_SECONDS`（默认 50 秒）。
-- 默认没有鉴权，请只在内网开放。审核详情能看到违规图片，需要限制时可在 `.env` 配置 `REVIEW_API_KEY`。
+- 默认没有鉴权，请只在内网开放。需要限制时可在 `.env` 配置 `REVIEW_API_KEY`，审核界面的接口（记录列表、统计、审核详情、策略关联）就要带密钥，检测接口不受影响。
 
 ## 视频怎么传
 
@@ -70,7 +70,7 @@ docker compose up -d --build
 ```
 
 - `text`、`images`、`video_urls` 至少一项，可以混合。
-- 策略三选一：`strategy_id`；或 `strategy_type` + `strategy_contents`；都不传则用内置默认审核规则。**传了策略就只按该策略判断，不再叠加默认规则**（与现有项目一致）。
+- 策略三选一：`strategy_id`；或 `strategy_type` + `strategy_contents`；都不传则按审核管理中关联的策略，没有关联的内容类型用内置默认规则。**传了策略就只按该策略判断，不再叠加默认规则**（与现有项目一致）。
 - `wait_seconds` 是最多同步等待的时间。默认不含视频时等 50 秒，含视频时立即返回。
 
 等待时间内完成返回 `200`；否则返回 `202`，`status` 为 `processing`，之后用 `task_id` 查询。
@@ -106,6 +106,39 @@ docker compose up -d --build
 
 平台侧建议：`合规` 放行，`不合规` 拦截并展示理由，`不确定` 转人工。
 
+## 审核界面接口
+
+字段说明见接口文档页 `/docs`。
+
+### 审核管理：策略关联
+
+策略在策略库（strategy-manager）里创建和修改，这里只给文字、图片、视频各自选用哪几条。
+
+| 接口 | 用途 |
+|---|---|
+| `GET /api/v1/strategy-bindings` | 查看关联，可用 `?content_type=text` 筛选 |
+| `POST /api/v1/strategy-bindings` | 新增关联：`{"content_type": "text", "strategy_id": 1}` |
+| `PUT /api/v1/strategy-bindings/{id}` | 启用或停用：`{"enabled": false}` |
+| `DELETE /api/v1/strategy-bindings/{id}` | 取消关联，不会删除策略 |
+
+- 可选的策略列表直接调用策略库的 `GET /api/strategies`。只能关联已启用、且类型包含该内容的策略。
+- 检测请求没有指定策略时，按这里的关联检测；某类没有启用的关联时用内置默认规则。
+- 同一类关联多条时合成一次检测，违反任意一条就是不合规。条数太多会影响判断，建议每类不超过 5 条。
+- 关联的策略在策略库被停用或删除后，**该类内容的检测会返回 503**，不会悄悄少检一条。列表里的 `problem` 会说明原因，停用或取消这条关联即可恢复。
+- 修改策略库里的策略，会影响所有关联了它的业务。
+
+### 不法信息监控：记录和统计
+
+| 接口 | 用途 |
+|---|---|
+| `GET /api/v1/audits` | 记录列表，从新到旧。`state` 按状态筛选，`page`、`page_size`（最多 100）分页 |
+| `GET /api/v1/audits/stats` | 总记录、合规、不合规、不确定、检测未完成、检测中的数量 |
+| `GET /api/v1/audits/{task_id}/review` | 单条详情，见“审核留存” |
+
+列表和统计都支持这些筛选：`type`（text / image / video）、`content_id`（可只填一部分）、`start_date`、`end_date`（北京时间，含当天）。
+
+`检测未完成` 从 `不确定` 中单独分出来：它是文件或模型出错，应重新提交，不是转人工。
+
 ## 审核留存
 
 供审核界面查看有问题的内容。文件存在服务器目录里，数据库表 `publish_audit_files` 只记位置。
@@ -132,7 +165,7 @@ docker compose up -d --build
 ```json
 {"type": "video", "index": 1, "second": 6.0, "time": "00:00:06",
  "url": "/api/content-publish-audit/api/v1/files/12?expires=1767089400&sign=……",
- "content_type": "image/jpeg", "size_bytes": 84213, "expires_at": "2027-06-28T10:05:15"}
+ "content_type": "image/jpeg", "size_bytes": 84213, "expires_at": "2027-06-28T10:05:15+08:00"}
 ```
 
 `url` 前面加上主机名就能直接放进 `<img>`，默认 10 分钟后失效，失效后重新调用本接口。服务重启后旧链接也会失效。

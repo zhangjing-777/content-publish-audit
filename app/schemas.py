@@ -7,6 +7,9 @@ from pydantic import BaseModel, Field, model_validator
 from app.config import settings
 
 Verdict = Literal["合规", "不合规", "不确定"]
+ContentType = Literal["text", "image", "video"]
+# 检测未完成：结论是“不确定”，但原因是文件或模型出错，应重新提交，不是转人工
+AuditState = Literal["合规", "不合规", "不确定", "检测未完成", "检测中"]
 
 
 class AuditRequest(BaseModel):
@@ -20,7 +23,7 @@ class AuditRequest(BaseModel):
     #    程序会用 ID 到 strategy-manager 查出类型和内容，需在 .env 配置 STRATEGY_API_URL；
     #    策略不存在、未启用（不是 on）或内容为空时返回 400。
     # 2. 直接写：不传 strategy_id，由调用方传 strategy_type + strategy_contents，不查策略服务，适合临时测试。
-    # 3. 都不传：使用内置的默认审核规则（涉黄、涉政、暴恐等）。
+    # 3. 都不传：按“审核管理”里给文字、图片、视频各自关联的策略检测；某类没有关联时，用内置的默认规则（涉黄、涉政、暴恐等）。
     # 注意：方式 1、2 只按所给策略判断，不会叠加默认规则。
     strategy_id: Optional[int] = Field(
         None, description="strategy-manager 中的策略 ID。传了它就不要再传 strategy_type / strategy_contents")
@@ -81,7 +84,7 @@ class AuditResponse(BaseModel):
     reason: Optional[str] = None
     check_failed: bool = False
     items: List[AuditItem] = Field(default_factory=list)
-    created_at: Optional[datetime] = None
+    created_at: Optional[datetime] = Field(None, description="提交时间（北京时间，带时区）")
     finished_at: Optional[datetime] = None
 
 
@@ -99,3 +102,50 @@ class ReviewFile(BaseModel):
 class ReviewResponse(AuditResponse):
     text: Optional[str] = Field(None, description="用户提交的文字原文")
     files: List[ReviewFile] = Field(default_factory=list, description="图片和视频违规截图；已到期或未留存时为空")
+
+
+class AuditSummary(BaseModel):
+    task_id: str
+    content_id: Optional[str] = None
+    types: List[ContentType] = Field(description="包含哪些内容；检测中的记录可能只列出文字")
+    state: AuditState
+    reason: Optional[str] = Field(None, description="理由的前 200 字，完整内容见审核详情")
+    text: Optional[str] = Field(None, description="文字原文的前 100 字")
+    created_at: datetime = Field(description="提交时间（北京时间，带时区）")
+    finished_at: Optional[datetime] = None
+
+
+class AuditList(BaseModel):
+    total: int = Field(description="符合筛选条件的总数")
+    page: int
+    page_size: int
+    items: List[AuditSummary]
+
+
+class AuditStats(BaseModel):
+    total: int = Field(description="总记录")
+    compliant: int = Field(description="合规")
+    non_compliant: int = Field(description="不合规")
+    uncertain: int = Field(description="不确定，需要人工审核")
+    failed: int = Field(description="检测未完成，需要重新提交")
+    processing: int = Field(description="检测中")
+
+
+class BindingCreate(BaseModel):
+    content_type: ContentType
+    strategy_id: int = Field(ge=1, le=2147483647, description="策略库中的策略 ID")
+    enabled: bool = True
+
+
+class BindingUpdate(BaseModel):
+    enabled: bool
+
+
+class StrategyBinding(BaseModel):
+    id: int
+    content_type: ContentType
+    strategy_id: int
+    enabled: bool
+    strategy_name: Optional[str] = Field(None, description="策略库中的当前名称，查不到时为 null")
+    strategy_status: Optional[str] = Field(None, description="策略库中的状态：on / off")
+    problem: Optional[str] = Field(None, description="有值表示策略不可用；这条关联仍启用的话，对应内容会无法检测")

@@ -16,14 +16,12 @@ from app.database import Database
 from app.evidence import Evidence, EvidenceStore
 from app.llm import Check, Finding, LLMAuditor, Strategy, fmt_time, image_budget
 from app.schemas import AuditItem, AuditRequest, AuditResponse, Violation
-from app.strategy import fetch_strategy
+from app.strategy import TYPE_NAMES, fetch_strategy, resolve_bindings
 
 logger = logging.getLogger(__name__)
 
 # (结论, 提示, 问题时间段, 问题截图)
 VideoOutcome = Tuple[Check, List[str], List[Violation], List[Tuple[float, bytes]]]
-
-TYPE_NAMES = {"text": "文字", "image": "图片", "video": "视频"}
 
 
 def summarize(checks: List[Tuple[str, Check]]) -> Check:
@@ -113,34 +111,49 @@ class AuditService:
                 media.check_video_url(url)
             except media.MediaError as e:
                 raise HTTPException(400, f"视频{i}: {e}")
-        strategy = Strategy(req.strategy_type, req.strategy_contents)
-        if req.strategy_id is not None:
-            strategy = await fetch_strategy(req.strategy_id)
+        strategies, snapshot = await self._choose_strategies(req)
 
         task_id = uuid.uuid4().hex
         try:
-            await self.db.create_task(task_id, req, strategy)
+            await self.db.create_task(task_id, req, snapshot)
         except Exception as e:
             logger.error("创建任务失败: %s: %s", type(e).__name__, e)
             raise HTTPException(503, "数据库不可用，请稍后重试")
-        task = asyncio.create_task(self._run(task_id, req, images, strategy))
+        task = asyncio.create_task(self._run(task_id, req, images, strategies))
         self.running[task_id] = task
         task.add_done_callback(lambda _: self.running.pop(task_id, None))
         return task_id, task
+
+    async def _choose_strategies(self, req: AuditRequest) -> Tuple[Dict[str, Strategy], Strategy]:
+        """返回 (每类内容使用的策略, 入库留痕的快照)。优先级：请求里指定的 > 审核管理关联的 > 内置默认规则"""
+        types = [t for t, value in (("text", req.text), ("image", req.images), ("video", req.video_urls)) if value]
+        if req.strategy_id is not None:
+            strategy = await fetch_strategy(req.strategy_id)
+        elif req.strategy_type or req.strategy_contents:
+            strategy = Strategy(req.strategy_type, req.strategy_contents)
+        else:
+            try:
+                bindings = [b for b in await self.db.list_bindings() if b["enabled"]]
+            except Exception as e:
+                logger.error("读取策略关联失败: %s: %s", type(e).__name__, e)
+                raise HTTPException(503, "数据库不可用，请稍后重试")
+            return await resolve_bindings(bindings, types)
+        return {t: strategy for t in types}, strategy
 
     async def get(self, task_id: str) -> Optional[AuditResponse]:
         return self.unsaved.get(task_id) or await self.db.get_task(task_id)
 
     # ------------------------------------------------------------ 执行
 
-    async def _run(self, task_id: str, req: AuditRequest, images: List[bytes], strategy: Strategy) -> AuditResponse:
+    async def _run(self, task_id: str, req: AuditRequest, images: List[bytes],
+                   strategies: Dict[str, Strategy]) -> AuditResponse:
         jobs = []  # (类型, 序号, video_url, 协程)
         if req.text:
-            jobs.append(("text", 1, None, self._audit_text(req.text, strategy)))
+            jobs.append(("text", 1, None, self._audit_text(req.text, strategies["text"])))
         for i, raw in enumerate(images, 1):
-            jobs.append(("image", i, None, self._audit_image(raw, strategy)))
+            jobs.append(("image", i, None, self._audit_image(raw, strategies["image"])))
         for i, url in enumerate(req.video_urls, 1):
-            jobs.append(("video", i, media.public_url(url), self._audit_video(url, strategy)))
+            jobs.append(("video", i, media.public_url(url), self._audit_video(url, strategies["video"])))
 
         futures = [asyncio.create_task(job[3]) for job in jobs]
         try:
