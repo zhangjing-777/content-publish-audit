@@ -7,13 +7,25 @@
 - **接口地址**：`http://172.18.0.130/api/content-publish-audit`
 - **在线调试**：`http://172.18.0.130/api/content-publish-audit/docs`
 - **数据格式**：JSON，UTF-8
-- **鉴权**：当前没有鉴权，仅限内网调用
+- **鉴权**：当前没有鉴权，仅限内网调用。如果服务方启用了审核密钥，调用审核界面的接口时，请求头要带 `X-Review-Key`
 
 | 接口 | 用途 |
 |---|---|
 | `POST /api/v1/audits` | 提交检测 |
 | `GET /api/v1/audits/{task_id}` | 查询结果 |
 | `GET /health` | 健康检查 |
+
+审核界面使用的接口：
+
+| 接口 | 用途 |
+|---|---|
+| `GET /api/v1/strategy-bindings` | 查看策略关联 |
+| `POST /api/v1/strategy-bindings` | 新增策略关联 |
+| `PUT /api/v1/strategy-bindings/{id}` | 启用或停用关联 |
+| `DELETE /api/v1/strategy-bindings/{id}` | 取消关联 |
+| `GET /api/v1/audits` | 检测记录列表 |
+| `GET /api/v1/audits/stats` | 检测统计 |
+| `GET /api/v1/audits/{task_id}/review` | 审核详情，含原文、图片和违规截图 |
 
 ## 1. 调用流程
 
@@ -220,14 +232,255 @@ curl http://172.18.0.130/api/content-publish-audit/api/v1/audits/b80e20ea09644f8
 
 **总结论的规则**：有一项不合规就是 `不合规`；没有不合规但有一项不确定，就是 `不确定`；全部合规才是 `合规`。
 
-## 4. 错误码
+## 4. 审核管理：策略关联
+
+供审核管理页面使用。策略在策略库中创建和修改，这里只设置文字、图片、视频各自使用哪几条。
+
+- 提交检测时不传策略，就按这里的关联检测；某类没有启用的关联时，用内置规则。
+- 同一类关联多条时只检测一次，违反任意一条就是不合规。建议每类不超过 5 条。
+- 停用或取消关联只影响内容发布检测，不会改动策略库，也不影响其他业务。
+- 关联的策略如果在策略库中被停用或删除，这类内容的检测会返回 `503`，停用或取消这条关联后恢复。
+
+可选的策略从策略库查询：
+
+```bash
+curl "http://172.18.0.130/api/strategy_manager/api/strategies?strategy_status=on"
+```
+
+### 查看关联
+
+`GET /api/v1/strategy-bindings`
+
+可选参数 `content_type`：`text`、`image`、`video`，不传则返回全部。
+
+```bash
+curl "http://172.18.0.130/api/content-publish-audit/api/v1/strategy-bindings?content_type=text"
+```
+
+返回 `200`：
+
+```json
+[
+  {
+    "id": 1,
+    "content_type": "text",
+    "strategy_id": 3,
+    "enabled": true,
+    "strategy_name": "诈骗引流",
+    "strategy_status": "on",
+    "problem": null
+  },
+  {
+    "id": 2,
+    "content_type": "text",
+    "strategy_id": 5,
+    "enabled": true,
+    "strategy_name": "广告用语",
+    "strategy_status": "off",
+    "problem": "策略已在策略库中停用"
+  }
+]
+```
+
+| 字段 | 说明 |
+|---|---|
+| `id` | 关联 ID，修改和取消时使用，不是策略 ID |
+| `content_type` | 用于哪类内容：`text`、`image`、`video` |
+| `strategy_id` | 策略库中的策略 ID |
+| `enabled` | 这条关联是否启用 |
+| `strategy_name`、`strategy_status` | 策略在策略库中的当前名称和状态，查不到时为 `null` |
+| `problem` | 有值表示策略不可用，页面应明显提示；正常为 `null` |
+
+### 新增关联
+
+`POST /api/v1/strategy-bindings`
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `content_type` | string | 是 | `text`、`image`、`video` |
+| `strategy_id` | integer | 是 | 策略必须已启用，且类型包含这类内容 |
+| `enabled` | boolean | 否 | 是否启用，默认 `true`。启用后马上生效 |
+
+```bash
+curl -X POST http://172.18.0.130/api/content-publish-audit/api/v1/strategy-bindings \
+  -H "Content-Type: application/json" \
+  -d '{"content_type": "text", "strategy_id": 3}'
+```
+
+成功返回 `201` 和新增的关联，字段同上。一次关联一条，同一类内容不能重复关联同一条策略（返回 `409`）。
+
+### 启用或停用关联
+
+`PUT /api/v1/strategy-bindings/{id}`
+
+```bash
+curl -X PUT http://172.18.0.130/api/content-publish-audit/api/v1/strategy-bindings/1 \
+  -H "Content-Type: application/json" \
+  -d '{"enabled": false}'
+```
+
+返回 `200` 和修改后的关联。停用时不查询策略库，`strategy_name` 和 `strategy_status` 为 `null`。
+
+### 取消关联
+
+`DELETE /api/v1/strategy-bindings/{id}`
+
+```bash
+curl -X DELETE http://172.18.0.130/api/content-publish-audit/api/v1/strategy-bindings/1
+```
+
+成功返回 `204`，没有内容。
+
+## 5. 不法信息监控：检测记录
+
+供监控页面使用。检测记录只能查看，不能修改或删除。
+
+### 筛选条件
+
+记录列表和统计都支持，可以组合使用，都不传则查全部：
+
+| 参数 | 说明 |
+|---|---|
+| `type` | 只看包含这类内容的记录：`text`、`image`、`video`。检测中的记录不会被查出来 |
+| `content_id` | 内容 ID，可以只填一部分 |
+| `start_date` | 开始日期，北京时间，含当天，如 `2026-12-01` |
+| `end_date` | 结束日期，北京时间，含当天 |
+
+### 记录状态
+
+| 状态 | 含义 | 处理 |
+|---|---|---|
+| `合规` | 没有发现问题 | 无需处理 |
+| `不合规` | 发现违规内容 | 查看详情 |
+| `不确定` | 模型无法判断 | 人工审核 |
+| `检测未完成` | 文件损坏、模型不可用等，没有得出完整结论 | 排查后重新提交 |
+| `检测中` | 还没有结果 | 等待 |
+
+“提交检测”和“查询结果”接口中没有 `检测未完成`，对应的是 `result` 为 `不确定` 且 `check_failed` 为 `true`。
+
+### 记录列表
+
+`GET /api/v1/audits`
+
+除上面的筛选条件外，还支持：
+
+| 参数 | 说明 |
+|---|---|
+| `state` | 按状态筛选，取值见上表 |
+| `page` | 第几页，从 1 开始，默认 1 |
+| `page_size` | 每页条数，1 到 100，默认 20 |
+
+按提交时间从新到旧排列。用 curl 传中文参数时要用下面的写法：
+
+```bash
+curl -G http://172.18.0.130/api/content-publish-audit/api/v1/audits \
+  --data-urlencode "state=不合规" \
+  -d start_date=2026-12-01 -d end_date=2026-12-31 -d page=1 -d page_size=20
+```
+
+返回 `200`：
+
+```json
+{
+  "total": 126,
+  "page": 1,
+  "page_size": 20,
+  "items": [
+    {
+      "task_id": "b80e20ea09644f89a28154e60a91bbda",
+      "content_id": "article-1003",
+      "types": ["text", "video"],
+      "state": "不合规",
+      "reason": "[视频1] [00:00:06-00:00:08] 画面中出现赌博网站的网址和二维码。",
+      "text": "周末活动预告，点击视频查看详情。",
+      "created_at": "2026-12-30T10:05:00+08:00",
+      "finished_at": "2026-12-30T10:05:15+08:00"
+    }
+  ]
+}
+```
+
+| 字段 | 说明 |
+|---|---|
+| `total` | 符合条件的总条数，用于分页 |
+| `types` | 包含哪些内容；检测中的记录可能只列出文字 |
+| `state` | 记录状态 |
+| `reason` | 理由的前 200 字，完整内容见审核详情 |
+| `text` | 文字原文的前 100 字，没有文字时为 `null` |
+| `created_at`、`finished_at` | 提交和完成时间，北京时间；检测中 `finished_at` 为 `null` |
+
+### 统计
+
+`GET /api/v1/audits/stats`
+
+```bash
+curl "http://172.18.0.130/api/content-publish-audit/api/v1/audits/stats?start_date=2026-12-01&end_date=2026-12-31"
+```
+
+返回 `200`：
+
+```json
+{
+  "total": 1280,
+  "compliant": 1098,
+  "non_compliant": 126,
+  "uncertain": 40,
+  "failed": 12,
+  "processing": 4
+}
+```
+
+依次为总记录、合规、不合规、不确定、检测未完成、检测中。总记录等于后面五项之和。
+
+### 审核详情
+
+`GET /api/v1/audits/{task_id}/review`
+
+```bash
+curl http://172.18.0.130/api/content-publish-audit/api/v1/audits/b80e20ea09644f89a28154e60a91bbda/review
+```
+
+返回内容与“查询结果”相同，另外多了两个字段：
+
+| 字段 | 说明 |
+|---|---|
+| `text` | 完整的文字原文 |
+| `files` | 可以查看的图片和视频截图。没有留存或已到期时为空数组 |
+
+`files` 中每一项：
+
+```json
+{
+  "type": "video",
+  "index": 1,
+  "second": 6.0,
+  "time": "00:00:06",
+  "url": "/api/content-publish-audit/api/v1/files/12?expires=1798596900&sign=3f6c…",
+  "content_type": "image/jpeg",
+  "size_bytes": 84213,
+  "expires_at": "2027-06-28T10:05:15+08:00"
+}
+```
+
+| 字段 | 说明 |
+|---|---|
+| `type`、`index` | 对应 `items` 中的哪张图片或哪个视频 |
+| `second`、`time` | 视频截图在第几秒；图片为 `null` |
+| `url` | 查看链接，前面加上 `http://172.18.0.130` 就能在浏览器中打开 |
+| `expires_at` | 文件到期删除的时间，不是链接失效的时间 |
+
+链接默认 10 分钟后失效，打开时返回 `404`，重新调用本接口就能拿到新链接。请不要保存链接。
+
+## 6. 错误码
 
 出错时返回 `{"detail": "错误原因"}`；`422` 的 `detail` 是列表，会指出哪个字段有问题。
 
 | HTTP 状态码 | 原因 | 处理 |
 |---|---|---|
-| `400` | 图片不是合法 base64 或超过大小；视频地址不允许；策略不存在、未启用或内容为空 | 按 `detail` 修改后重新提交 |
-| `404` | `task_id` 不存在 | 检查 `task_id` |
+| `400` | 图片不是合法 base64 或超过大小；视频地址不允许；策略不存在、未启用、内容为空，或不适用于所选的内容类型 | 按 `detail` 修改后重新提交 |
+| `401` | 审核密钥不正确，仅在启用密钥时出现 | 检查请求头 `X-Review-Key` |
+| `404` | `task_id` 或关联 ID 不存在；图片链接已失效 | 检查 ID；重新获取图片链接 |
+| `409` | 这类内容已经关联了同一条策略 | 不用重复关联 |
 | `413` | 整个请求太大，被网关拒绝 | 减少图片数量，分几次提交 |
 | `422` | 字段缺失、类型不对或超过数量限制 | 按 `detail` 修改后重新提交 |
 | `500` | 服务内部错误或配置缺失 | 联系服务方 |
@@ -239,7 +492,7 @@ curl http://172.18.0.130/api/content-publish-audit/api/v1/audits/b80e20ea09644f8
 
 相同的 `content_id` 重复提交不会去重，每次都会产生新任务。
 
-## 5. 性能参考
+## 7. 性能参考
 
 **文字和普通图片通常几秒内返回，视频通常需要几十秒到几分钟。** 处理能力由大模型决定，请求超过处理能力时会排队，耗时变长。
 
@@ -263,7 +516,7 @@ curl http://172.18.0.130/api/content-publish-audit/api/v1/audits/b80e20ea09644f8
 
 > 以上为 2026 年 12 月 30 日在当前环境小批量实测的参考值，每种内容单独测试，不作为性能承诺。文字、图片、视频同时提交时会互相占用处理能力，实际会更慢。高清视频尚未测试，预计比上表慢。
 
-## 6. 检测范围说明
+## 8. 检测范围说明
 
 - **视频的声音不检测**，只看画面（包括画面里的字幕）。
 - **视频是抽帧检测**：5 分钟以内约每秒 1 张；更长的最多抽约 300 张，间隔会拉大，例如 12 分钟的视频约每 2.5 秒 1 张。短暂出现的画面可能漏检，违规时间的误差约等于抽帧间隔。
