@@ -36,6 +36,9 @@ class Settings(BaseSettings):
     # ---------- 策略服务（strategy-manager） ----------
     STRATEGY_API_URL: str = ""  # 如 http://172.18.0.130:8203，不使用 strategy_id 时可不填
 
+    # ---------- 登录服务（account_manager） ----------
+    ACCOUNT_API_URL: str = ""  # 如 http://172.18.0.130:8200。人工放行时用来核实管理员身份，不填则不能放行
+
     # ---------- 图片 ----------
     IMAGE_MAX_LONG_SIDE: int = 1920
     IMAGE_JPEG_QUALITY: int = 85

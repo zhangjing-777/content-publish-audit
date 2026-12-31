@@ -7,13 +7,13 @@ import time
 import uuid
 from collections import OrderedDict
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Awaitable, Callable, Dict, List, Optional, Tuple, Union
 
 from fastapi import HTTPException
 
 from app import media
 from app.config import settings
-from app.database import Database
+from app.database import Database, text_sha256
 from app.evidence import Evidence, EvidenceStore
 from app.llm import Check, Finding, FramesCheck, LLMAuditor, Strategy, fmt_time, image_budget
 from app.schemas import AuditItem, AuditRequest, AuditResponse, Violation
@@ -150,13 +150,17 @@ class AuditService:
 
     async def _run(self, task_id: str, req: AuditRequest, images: List[bytes],
                    strategies: Dict[str, Strategy]) -> AuditResponse:
+        # 图片和视频文件的指纹，随明细入库；视频要等下载完才有
+        hashes = {("image", i): hashlib.sha256(raw).hexdigest() for i, raw in enumerate(images, 1)}
         jobs = []  # (类型, 序号, video_url, 协程)
         if req.text:
-            jobs.append(("text", 1, None, self._audit_text(req.text, strategies["text"])))
+            jobs.append(("text", 1, None, self._unless_exempt(
+                "text", text_sha256(req.text), lambda: self._audit_text(req.text, strategies["text"]))))
         for i, raw in enumerate(images, 1):
-            jobs.append(("image", i, None, self._audit_image(raw, strategies["image"])))
+            jobs.append(("image", i, None, self._unless_exempt(
+                "image", hashes["image", i], lambda raw=raw: self._audit_image(raw, strategies["image"]))))
         for i, url in enumerate(req.video_urls, 1):
-            jobs.append(("video", i, media.public_url(url), self._audit_video(url, strategies["video"])))
+            jobs.append(("video", i, media.public_url(url), self._audit_video(url, strategies["video"], i, hashes)))
 
         futures = [asyncio.create_task(job[3]) for job in jobs]
         try:
@@ -195,14 +199,13 @@ class AuditService:
         ])
         resp = AuditResponse(task_id=task_id, content_id=req.content_id, status="completed", result=total.result,
                              reason=total.reason, check_failed=total.failed, items=items)
-        hashes = {i: hashlib.sha256(raw).hexdigest() for i, raw in enumerate(images, 1)}
         # 先存文件再标记完成，审核界面看到结论时图片已经可以查看
         await self.evidence.save(task_id, keep)
         saved = await self._save(resp, hashes)
         logger.info("任务 %s 完成: %s", task_id, total.result)
         return saved
 
-    async def _save(self, resp: AuditResponse, hashes: Dict[int, str]) -> AuditResponse:
+    async def _save(self, resp: AuditResponse, hashes: Dict[Tuple[str, int], str]) -> AuditResponse:
         for attempt in range(1, 4):
             try:
                 await self.db.finish_task(resp, hashes)
@@ -218,6 +221,17 @@ class AuditService:
         except Exception:
             return resp
 
+    async def _unless_exempt(self, type_: str, sha256: str, audit: Callable[[], Awaitable[tuple]]) -> tuple:
+        """人工放行过的内容直接判合规，否则正常检测。只影响这一个素材"""
+        try:
+            exemption_id = await self.db.find_exemption(type_, sha256)
+        except Exception as e:  # 查不到放行记录就照常检测，不能因此放过内容
+            logger.error("查询放行记录失败，照常检测: %s: %s", type(e).__name__, e)
+            exemption_id = None
+        if exemption_id is not None:
+            return Check("合规", f"人工放行（编号 {exemption_id}）"), []
+        return await audit()
+
     async def _audit_text(self, text: str, strategy: Strategy) -> Tuple[Check, List[str]]:
         chunks = split_text(text)
         checks = await asyncio.gather(*[self.llm.check_text(c, strategy) for c in chunks])
@@ -229,12 +243,15 @@ class AuditService:
         checks = await asyncio.gather(*[self.llm.check_image(jpeg, strategy) for _, jpeg in parts])
         return summarize([(label, c) for (label, _), c in zip(parts, checks)]), warnings
 
-    async def _audit_video(self, url: str, strategy: Strategy) -> VideoOutcome:
+    async def _audit_video(self, url: str, strategy: Strategy, index: int,
+                           hashes: Dict[Tuple[str, int], str]) -> tuple:
         deadline = time.monotonic() + settings.TASK_TIMEOUT_SECONDS
         async with self._video_jobs:
             with tempfile.TemporaryDirectory(prefix="publish-audit-") as tmp:
                 path = await asyncio.to_thread(media.download_video, url, Path(tmp) / "video")
-                return await self._audit_video_file(path, strategy, deadline)
+                sha256 = hashes["video", index] = await asyncio.to_thread(media.file_sha256, path)
+                return await self._unless_exempt(
+                    "video", sha256, lambda: self._audit_video_file(path, strategy, deadline))
 
     async def _audit_video_file(
             self, path: Path, strategy: Strategy, deadline: float) -> VideoOutcome:

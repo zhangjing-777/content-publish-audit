@@ -2,7 +2,7 @@
 from datetime import datetime
 from typing import List, Literal, Optional
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.config import settings
 
@@ -99,9 +99,44 @@ class ReviewFile(BaseModel):
     expires_at: datetime = Field(description="文件到期删除的时间，不是链接的过期时间")
 
 
+class ExemptionCreate(BaseModel):
+    type: ContentType
+    index: int = Field(ge=1, le=1000, description="对应 items 中同类型的第几个，从 1 开始")
+    reason: str = Field(max_length=500, description="放行原因，必填")
+
+    @field_validator("reason")
+    @classmethod
+    def _reason(cls, value):
+        value = value.replace("\x00", "").strip()
+        if not value:
+            raise ValueError("请填写放行原因")
+        return value
+
+
+class Exemption(BaseModel):
+    id: int = Field(description="放行编号")
+    type: ContentType
+    index: int = Field(description="同类型内的序号，从 1 开始")
+    task_id: str = Field(description="在哪条检测记录上放行的")
+    reason: str
+    created_by: str = Field(description="放行人")
+    created_at: datetime = Field(description="放行时间（北京时间，带时区）")
+    revoked_by: Optional[str] = Field(None, description="撤销人，未撤销为 null")
+    revoked_at: Optional[datetime] = None
+
+
+class ExemptionList(BaseModel):
+    total: int
+    page: int
+    page_size: int
+    items: List[Exemption]
+
+
 class ReviewResponse(AuditResponse):
     text: Optional[str] = Field(None, description="用户提交的文字原文")
     files: List[ReviewFile] = Field(default_factory=list, description="图片和视频违规截图；已到期或未留存时为空")
+    exemptions: List[Exemption] = Field(
+        default_factory=list, description="本记录中目前处于放行状态的素材，type 和 index 对应 items")
 
 
 class AuditSummary(BaseModel):

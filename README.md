@@ -8,7 +8,7 @@
 |---|---|
 | 检测策略 | 直接调用 `strategy-manager` 的 `GET /api/strategies/{id}` |
 | 大模型判断 | 调用 vLLM 上的 Qwen3.6-35B-A3B，`app/prompt.py` 原样拷自该项目，压缩、重试、节流参数也相同 |
-| 数据库 | 同一个 OpenGauss，新建 `publish_audit_tasks`、`publish_audit_items`、`publish_audit_files`、`publish_audit_strategy_bindings` 四张表，不读写其他项目的表 |
+| 数据库 | 同一个 OpenGauss，新建 `publish_audit_tasks`、`publish_audit_items`、`publish_audit_files`、`publish_audit_strategy_bindings`、`publish_audit_exemptions` 五张表，不读写其他项目的表 |
 
 没有直接调用现有的 `/cds_url_audit`：它只接收网页 URL、要先经过爬虫截图，并且只返回成功/失败数量，不返回结论和理由。
 
@@ -27,11 +27,12 @@ LLM_MODEL=Qwen3.6-35B-A3B
 LLM_API_KEY=
 LLM_ENABLE_THINKING=false
 STRATEGY_API_URL=http://<IP>/api/strategy_manager
+ACCOUNT_API_URL=http://<IP>/api/account_manager
 VIDEO_ALLOWED_HOSTS=
 EVIDENCE_DIR=./evidence
 ```
 
-`STRATEGY_API_URL` 只填到服务前缀，程序会自动拼 `/api/strategies/{id}`。其他可调参数见 `app/config.py`。
+`STRATEGY_API_URL` 只填到服务前缀，程序会自动拼 `/api/strategies/{id}`。`ACCOUNT_API_URL` 是登录服务的前缀，人工放行时用来核实管理员身份，不填就不能放行，其他功能不受影响。其他可调参数见 `app/config.py`。
 
 ```bash
 docker compose up -d --build
@@ -138,6 +139,21 @@ docker compose up -d --build
 列表和统计都支持这些筛选：`type`（text / image / video）、`content_id`（可只填一部分）、`start_date`、`end_date`（北京时间，含当天）。
 
 `检测未完成` 从 `不确定` 中单独分出来：它是文件或模型出错，应重新提交，不是转人工。
+
+### 不法信息监控：人工放行
+
+模型误判时，管理员对记录里的某一项放行，之后原样再提交就直接合规，不再送模型。
+
+| 接口 | 用途 |
+|---|---|
+| `POST /api/v1/audits/{task_id}/exemptions` | 放行：`{"type": "text", "index": 1, "reason": "误判"}` |
+| `GET /api/v1/exemptions` | 放行记录，`active=true` 只看生效中的 |
+| `DELETE /api/v1/exemptions/{id}` | 撤销，记录保留 |
+
+- 放行和撤销要带登录令牌 `Authorization: Bearer ...`，由登录服务（account_manager）核实管理员身份。
+- 按文件或文字的 SHA-256 匹配，内容改动就重新检测。平台如果重新压缩图片，就匹配不上。
+- 视频指纹从本功能上线后才开始保存，更早的视频记录要重新提交一次才能放行。
+- 查询放行记录出错时照常检测，不会放过内容。
 
 ## 审核留存
 

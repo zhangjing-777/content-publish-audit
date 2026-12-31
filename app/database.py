@@ -1,4 +1,5 @@
 """OpenGauss 读写（psycopg v3 连接池，与现有项目一致）。只操作本项目自己的表。"""
+import hashlib
 import json
 import logging
 from datetime import datetime, time, timedelta, timezone
@@ -19,7 +20,15 @@ STATE_SQL = """CASE WHEN t.status = 'processing' THEN '检测中'
     WHEN t.result = '不确定' AND t.check_failed THEN '检测未完成' ELSE t.result END"""
 BINDING_COLUMNS = "id, content_type, strategy_id, enabled"
 
+EXEMPTION_COLUMNS = """id, item_type AS type, item_index AS index, task_id, reason, created_by, revoked_by,
+    CAST(created_at AS TIMESTAMPTZ) AS created_at, CAST(revoked_at AS TIMESTAMPTZ) AS revoked_at"""
+
 SCHEMA_FILE = Path(__file__).resolve().parent.parent / "sql" / "create_tables.sql"
+
+
+def text_sha256(text: str) -> str:
+    """文字的指纹。忽略首尾空白、换行符写法和存不进数据库的 NUL，其余任何改动都会变"""
+    return hashlib.sha256(text.replace("\x00", "").replace("\r\n", "\n").strip().encode("utf-8", "surrogatepass")).hexdigest()
 
 
 def _beijing(row: dict) -> dict:
@@ -70,7 +79,7 @@ class Database:
                     task_id, req.content_id, req.text, req.strategy_id, strategy.type, strategy.contents)],
             )
 
-    async def finish_task(self, resp: AuditResponse, image_hashes: Dict[int, str]):
+    async def finish_task(self, resp: AuditResponse, hashes: Dict[Tuple[str, int], str]):
         """在一个事务里写入明细和总结论"""
         async with self.pool.connection() as conn:
             for item in resp.items:
@@ -82,7 +91,7 @@ class Database:
                     VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     """,
                     (resp.task_id, item.type, item.index, (item.video_url or "").replace("\x00", "") or None,
-                     image_hashes.get(item.index) if item.type == "image" else None,
+                     hashes.get((item.type, item.index)),
                      item.result, item.reason.replace("\x00", ""), item.check_failed,
                      json.dumps([v.model_dump() for v in item.violations], ensure_ascii=False).replace("\\u0000", ""),
                      json.dumps(item.warnings, ensure_ascii=False)),
@@ -206,6 +215,59 @@ class Database:
     async def delete_binding(self, binding_id: int) -> bool:
         return bool(await self._fetch(
             "DELETE FROM publish_audit_strategy_bindings WHERE id = %s RETURNING id", binding_id))
+
+    # ------------------------------------------------------------ 人工放行
+
+    async def find_exemption(self, item_type: str, sha256: str) -> Optional[int]:
+        """这份内容目前有效的放行编号"""
+        rows = await self._fetch(
+            """SELECT id FROM publish_audit_exemptions
+               WHERE sha256 = %s AND item_type = %s AND revoked_at IS NULL ORDER BY id LIMIT 1""", sha256, item_type)
+        return rows[0]["id"] if rows else None
+
+    async def item_hashes(self, task_id: str) -> Dict[Tuple[str, int], str]:
+        """一条检测记录中各素材的指纹。功能上线前检测的视频没有指纹"""
+        rows = await self._fetch(
+            """SELECT i.item_type, i.item_index, i.image_sha256, t.text_content
+               FROM publish_audit_items i JOIN publish_audit_tasks t ON t.task_id = i.task_id
+               WHERE i.task_id = %s""", task_id)
+        found = {(r["item_type"], r["item_index"]):
+                 text_sha256(r["text_content"] or "") if r["item_type"] == "text" else r["image_sha256"] for r in rows}
+        return {k: v for k, v in found.items() if v}
+
+    async def add_exemption(self, item_type: str, sha256: str, task_id: str, item_index: int,
+                            reason: str, created_by: str) -> dict:
+        rows = await self._fetch(
+            f"""INSERT INTO publish_audit_exemptions (item_type, sha256, task_id, item_index, reason, created_by)
+                VALUES (%s, %s, %s, %s, %s, %s) RETURNING {EXEMPTION_COLUMNS}""",
+            item_type, sha256, task_id, item_index, reason, created_by)
+        return _beijing(rows[0])
+
+    async def revoke_exemption(self, exemption_id: int, revoked_by: str) -> bool:
+        """撤销。两人同时放行同一内容会有两行，按内容一起撤销，避免撤了一条另一条还生效"""
+        return bool(await self._fetch(
+            """UPDATE publish_audit_exemptions SET revoked_by = %s, revoked_at = NOW()
+               WHERE revoked_at IS NULL AND (item_type, sha256) IN (
+                   SELECT item_type, sha256 FROM publish_audit_exemptions WHERE id = %s AND revoked_at IS NULL)
+               RETURNING id""", revoked_by, exemption_id))
+
+    async def task_exemptions(self, task_id: str) -> List[dict]:
+        """一条检测记录中目前处于放行状态的素材，类型和序号按这条记录的来"""
+        out = []
+        for (item_type, index), sha256 in sorted((await self.item_hashes(task_id)).items()):
+            rows = await self._fetch(
+                f"""SELECT {EXEMPTION_COLUMNS} FROM publish_audit_exemptions
+                    WHERE sha256 = %s AND item_type = %s AND revoked_at IS NULL ORDER BY id LIMIT 1""", sha256, item_type)
+            out += [{**_beijing(r), "index": index} for r in rows]
+        return out
+
+    async def list_exemptions(self, active: Optional[bool], page: int, page_size: int) -> Tuple[int, List[dict]]:
+        where = {None: "1 = 1", True: "revoked_at IS NULL", False: "revoked_at IS NOT NULL"}[active]
+        total = (await self._fetch(f"SELECT COUNT(*) AS n FROM publish_audit_exemptions WHERE {where}"))[0]["n"]
+        rows = await self._fetch(
+            f"""SELECT {EXEMPTION_COLUMNS} FROM publish_audit_exemptions WHERE {where}
+                ORDER BY id DESC LIMIT %s OFFSET %s""", page_size, (page - 1) * page_size)
+        return total, [_beijing(r) for r in rows]
 
     # ------------------------------------------------------------ 审核留存
 

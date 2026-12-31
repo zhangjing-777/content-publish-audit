@@ -1,18 +1,23 @@
-"""审核界面用的接口：记录列表、统计、审核详情、策略关联"""
+"""审核界面用的接口：记录列表、统计、审核详情、人工放行、策略关联"""
 import asyncio
 import hmac
+import logging
 from datetime import date
 from typing import Annotated, List, Literal, Optional
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query, Request
 from psycopg.errors import UniqueViolation
 
+from app.account import require_admin
 from app.config import settings
 from app.database import Database
 from app.llm import fmt_time
-from app.schemas import (AuditList, AuditState, AuditStats, BindingCreate, BindingUpdate, ContentType, ReviewFile,
-                         ReviewResponse, StrategyBinding)
+from app.schemas import (AuditList, AuditState, AuditStats, BindingCreate, BindingUpdate, ContentType, Exemption,
+                         ExemptionCreate, ExemptionList, ReviewFile, ReviewResponse, StrategyBinding)
 from app.strategy import TYPE_NAMES, get_strategy, get_usable_strategy, supports
+
+
+logger = logging.getLogger(__name__)
 
 
 async def check_key(x_review_key: Annotated[
@@ -75,7 +80,58 @@ async def review_audit(task_id: str, request: Request):
                         time=None if r["second"] is None else fmt_time(r["second"]),
                         url=request.app.root_path + service.evidence.link(r["id"]), content_type=r["content_type"],
                         size_bytes=r["size_bytes"], expires_at=r["expires_at"]) for r in rows]
-    return ReviewResponse(**result.model_dump(), text=text, files=files)
+    return ReviewResponse(**result.model_dump(), text=text, files=files,
+                          exemptions=await service.db.task_exemptions(task_id))
+
+
+# ---------------------------------------------------------------- 不法信息监控：人工放行
+
+Admin = Annotated[str, Depends(require_admin)]
+
+
+@router.post("/audits/{task_id}/exemptions", response_model=Exemption, status_code=201, summary="人工放行（仅管理员）")
+async def create_exemption(task_id: str, body: ExemptionCreate, request: Request, admin: Admin):
+    """
+    对误判的一个素材放行。之后提交内容完全相同的素材，直接判合规，不再送模型；改动过的会重新检测。
+    原记录的结论不变，客户需要重新提交才能通过。
+    """
+    db = _db(request)
+    task = await db.get_task(task_id)
+    if task is None:
+        raise HTTPException(404, "任务不存在")
+    item = next((i for i in task.items if (i.type, i.index) == (body.type, body.index)), None)
+    if item is None:
+        raise HTTPException(404, "检测还没完成" if task.status == "processing" else "这条记录里没有这个素材")
+    if item.result == "合规":
+        raise HTTPException(409, "这个素材已经是合规，不需要放行")
+    if item.result == "不确定" and item.check_failed:
+        raise HTTPException(409, "这个素材没有检测完，请重新提交检测，不能放行")
+    sha256 = (await db.item_hashes(task_id)).get((body.type, body.index))
+    if not sha256:
+        raise HTTPException(409, "这条记录没有保存视频指纹，请重新提交一次这个视频，再对新记录放行")
+    if await db.find_exemption(body.type, sha256) is not None:
+        raise HTTPException(409, "这份内容已经放行过了")
+    row = await db.add_exemption(body.type, sha256, task_id, body.index, body.reason, admin)
+    logger.info("人工放行: 编号 %s 任务 %s %s%d 操作人 %s", row["id"], task_id, body.type, body.index, admin)
+    return row
+
+
+@router.get("/exemptions", response_model=ExemptionList, summary="放行记录")
+async def list_exemptions(request: Request,
+                          active: Annotated[Optional[bool], Query(description="true 只看生效中的，false 只看已撤销的")] = None,
+                          page: Annotated[int, Query(ge=1, le=100000)] = 1,
+                          page_size: Annotated[int, Query(ge=1, le=100)] = 20):
+    """按放行时间从新到旧，撤销的也保留。"""
+    total, items = await _db(request).list_exemptions(active, page, page_size)
+    return ExemptionList(total=total, page=page, page_size=page_size, items=items)
+
+
+@router.delete("/exemptions/{exemption_id}", status_code=204, summary="撤销放行（仅管理员）")
+async def revoke_exemption(exemption_id: Annotated[int, Path(ge=1, le=2 ** 63 - 1)], request: Request, admin: Admin):
+    """撤销后，同样的内容再提交会重新检测。之前已经通过的记录不受影响。"""
+    if not await _db(request).revoke_exemption(exemption_id, admin):
+        raise HTTPException(404, "放行记录不存在或已撤销")
+    logger.info("撤销放行: 编号 %d 操作人 %s", exemption_id, admin)
 
 
 # ---------------------------------------------------------------- 审核管理：策略关联

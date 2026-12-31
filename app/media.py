@@ -1,6 +1,7 @@
 """图片预处理、视频下载与抽帧。这里都是同步函数，由 service 放到线程里执行。"""
 import base64
 import binascii
+import hashlib
 import io
 import json
 import logging
@@ -186,6 +187,11 @@ def download_video(url: str, dest: Path) -> Path:
     except httpx.HTTPError as e:
         raise MediaError(f"视频下载失败: {type(e).__name__}")
     return dest
+
+
+def file_sha256(path: Path) -> str:
+    with open(path, "rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
 
 
 @dataclass
